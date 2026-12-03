@@ -22,7 +22,9 @@ type Config struct {
 }
 
 func Load() (Config, error) {
-	_ = godotenv.Load()
+	if err := godotenv.Load(); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return Config{}, fmt.Errorf("load .env: %w", err)
+	}
 
 	cfg := Config{
 		Env:               getEnv("APP_ENV", "development"),
@@ -53,8 +55,17 @@ func Load() (Config, error) {
 		cfg.WSMaxMessageBytes = limit
 	}
 
-	if strings.EqualFold(cfg.Env, "production") && cfg.JWTSecret == "dev-only-secret-change-me" {
-		return Config{}, errors.New("JWT_SECRET must be set in production")
+	if !strings.EqualFold(cfg.Env, "development") && !strings.EqualFold(cfg.Env, "production") {
+		return Config{}, errors.New("APP_ENV must be development or production")
+	}
+
+	if strings.EqualFold(cfg.Env, "production") {
+		if cfg.JWTSecret == "dev-only-secret-change-me" || cfg.JWTSecret == "change-me-to-a-long-random-string" {
+			return Config{}, errors.New("JWT_SECRET must be set to a unique secret in production")
+		}
+		if len(cfg.JWTSecret) < 32 {
+			return Config{}, errors.New("JWT_SECRET must contain at least 32 bytes in production")
+		}
 	}
 
 	return cfg, nil

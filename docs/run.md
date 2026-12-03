@@ -57,7 +57,7 @@
 | `APP_ENV` | `development` | Окружение: `development` или `production`. |
 | `HTTP_ADDR` | `:8080` | Адрес и порт HTTP/WebSocket сервера. |
 | `DATABASE_URL` | `postgres://amini:amini@localhost:5433/amini?sslmode=disable` | Строка подключения PostgreSQL. |
-| `JWT_SECRET` | `dev-only-secret-change-me` | Секрет подписи JWT. В `production` должен быть задан явно. |
+| `JWT_SECRET` | `dev-only-secret-change-me` | Секрет подписи JWT. В `production` должен быть уникальным и содержать минимум 32 байта. |
 | `JWT_TTL` | `72h` | Срок действия JWT. Формат `time.Duration` Go, например `24h`, `72h`, `30m`. |
 | `ALLOWED_ORIGINS` | пусто | Список разрешённых Origin через запятую для CORS и WebSocket. Пустое значение разрешает все Origin только вне `production`. |
 | `WS_ALLOWED_ORIGINS` | пусто | Устаревшее имя `ALLOWED_ORIGINS`; поддерживается для совместимости. |
@@ -84,7 +84,7 @@ go vet ./...     # статический анализ
 
 Текущий репозиторий является backend-прототипом. Перед production-эксплуатацией необходимо как минимум:
 
-- задать длинный случайный `JWT_SECRET` и хранить его в секрет-хранилище;
+- задать уникальный случайный `JWT_SECRET` длиной минимум 32 байта и хранить его в секрет-хранилище;
 - включить HTTPS/WSS;
 - явно ограничить `ALLOWED_ORIGINS` доверенными доменами;
 - добавить rate limiting и более строгую валидацию;

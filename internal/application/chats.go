@@ -3,6 +3,7 @@ package application
 import (
 	"context"
 	"strings"
+	"unicode/utf8"
 
 	"amini/internal/domain"
 )
@@ -47,7 +48,7 @@ func (s *ChatService) CreateGroupChat(ctx context.Context, creatorID, title stri
 	if title == "" {
 		return domain.Chat{}, domain.NewValidationError("title", "title is required")
 	}
-	if len(title) > 128 {
+	if utf8.RuneCountInString(title) > 128 {
 		return domain.Chat{}, domain.NewValidationError("title", "title must contain at most 128 characters")
 	}
 	if len(memberIDs) > 100 {
