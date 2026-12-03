@@ -1,0 +1,21 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: amini-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: amini
+      POSTGRES_PASSWORD: amini
+      POSTGRES_DB: amini
+    ports:
+      - "5433:5432"
+    volumes:
+      - amini-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U amini -d amini"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  amini-postgres-data:
