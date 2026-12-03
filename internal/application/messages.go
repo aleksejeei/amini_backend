@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log/slog"
 	"strings"
+	"unicode/utf8"
 
 	"amini/internal/domain"
 )
@@ -154,10 +155,11 @@ func (s *MessageService) SyncChat(ctx context.Context, chatID, userID string, af
 		return ChatSync{}, err
 	}
 
-	hasMore := false
-	if len(messages) == limit && len(messages) > 0 {
-		hasMore = messages[len(messages)-1].Seq < latestSeq
+	lastReturnedSeq := afterSeq
+	if len(messages) > 0 {
+		lastReturnedSeq = messages[len(messages)-1].Seq
 	}
+	hasMore := lastReturnedSeq < latestSeq
 	return ChatSync{
 		ChatID:    chatID,
 		AfterSeq:  afterSeq,
@@ -245,7 +247,7 @@ func normalizeSendMessageInput(input SendMessageInput) (domain.CreateMessageInpu
 	var clientMessageID *string
 	input.ClientMessageID = strings.TrimSpace(input.ClientMessageID)
 	if input.ClientMessageID != "" {
-		if len(input.ClientMessageID) > maxClientMessageIDLength {
+		if utf8.RuneCountInString(input.ClientMessageID) > maxClientMessageIDLength {
 			return domain.CreateMessageInput{}, domain.NewValidationError("client_message_id", "client_message_id must contain at most %d characters", maxClientMessageIDLength)
 		}
 		clientMessageID = &input.ClientMessageID

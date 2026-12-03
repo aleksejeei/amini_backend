@@ -8,7 +8,7 @@ services:
       POSTGRES_PASSWORD: amini
       POSTGRES_DB: amini
     ports:
-      - "5433:5432"
+      - "127.0.0.1:5433:5432"
     volumes:
       - amini-postgres-data:/var/lib/postgresql/data
     healthcheck:
