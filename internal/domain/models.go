@@ -19,6 +19,12 @@ type AuthUser struct {
 	PasswordHash string
 }
 
+type AuthToken struct {
+	Token     string
+	TokenType string
+	ExpiresAt time.Time
+}
+
 type ChatType string
 
 const (

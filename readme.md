@@ -23,7 +23,7 @@ Backend-прототип мессенджера Amini на Go и PostgreSQL. Р�
 ```bash
 cp .env.example .env
 docker compose up -d postgres
-go run ./cmd/amini-server
+go run ./cmd/app
 ```
 
 Проверка:

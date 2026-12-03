@@ -25,7 +25,7 @@
 3. Запустите backend:
 
    ```bash
-   go run ./cmd/amini-server
+   go run ./cmd/app
    ```
 
    или:

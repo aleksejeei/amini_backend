@@ -1,10 +1,10 @@
 .PHONY: run build db-up db-down tidy
 
 run:
-	go run ./cmd/amini-server
+	go run ./cmd/app
 
 build:
-	go build -o bin/amini-server ./cmd/amini-server
+	go build -o bin/amini-server ./cmd/app
 
 db-up:
 	docker compose up -d postgres

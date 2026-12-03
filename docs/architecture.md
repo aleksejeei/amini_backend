@@ -18,32 +18,54 @@ Backend реализует:
 ## Основные слои
 
 ```text
-cmd/amini-server
-└── точка входа, инициализация конфигурации, БД, миграций и HTTP-сервера
-
-internal/config
-└── загрузка переменных окружения и .env
-
-internal/auth
-└── bcrypt-хеширование паролей и выпуск/проверка JWT
+cmd/app
+└── composition root: конфигурация, logger, пул PostgreSQL, миграции,
+    сборка use cases и адаптеров, запуск/graceful shutdown HTTP-сервера
 
 internal/domain
-└── доменные модели пользователей, чатов, сообщений и статусов
+└── доменные модели, доменные ошибки и порты репозиториев/сервисов
 
-internal/store
-└── интерфейс хранилища, PostgreSQL-реализация и embedded SQL-миграции
+internal/application
+└── сценарии регистрации, аутентификации, пользователей, чатов и сообщений;
+    валидация бизнес-входных данных и оркестрация realtime-доставки
 
-internal/api
-└── REST handlers, auth middleware, CORS, WebSocket hub и протокол событий
+internal/adapters/inbound/httpapi
+└── REST handlers, auth middleware, CORS и маппинг ошибок в HTTP-контракт
+
+internal/adapters/inbound/websocket
+└── WebSocket endpoint, протокол событий, connection hub и presence;
+    hub также реализует исходящий порт realtime-уведомлений приложения
+
+internal/adapters/inbound/origin
+└── общая политика проверки Origin для HTTP CORS и WebSocket
+
+internal/adapters/outbound/postgresstore
+└── PostgreSQL-реализации портов репозиториев пользователей, чатов и сообщений
+
+internal/adapters/outbound/security
+└── bcrypt password hasher и JWT token provider
+
+internal/infrastructure/config
+└── загрузка переменных окружения и .env
+
+internal/infrastructure/postgres
+└── создание пула подключений и embedded SQL-миграции
+
+internal/infrastructure/logging
+└── настройка log/slog
 ```
+
+Зависимости направлены внутрь: входящие и исходящие адаптеры зависят от `application`/`domain`, application зависит от `domain` и не знает об HTTP, WebSocket, PostgreSQL или конкретных криптографических адаптерах, а `domain` не знает о внешних слоях. Конкретные реализации портов собираются только в `cmd/app`.
 
 ## Поток HTTP-запроса
 
 1. Клиент отправляет HTTP-запрос.
 2. Для защищённых маршрутов middleware извлекает `Authorization: Bearer <token>`.
-3. JWT проверяется, из БД загружается текущий пользователь.
-4. Handler вызывает метод хранилища.
-5. Ответ возвращается в JSON.
+3. `AuthService` проверяет JWT и загружает текущего пользователя через порт репозитория.
+4. Handler декодирует транспортное представление и вызывает соответствующий use case application-слоя.
+5. Use case выполняет бизнес-валидацию и обращается к портам репозиториев/инфраструктурных сервисов.
+6. PostgreSQL-адаптер выполняет SQL-операции; при необходимости realtime-порт публикует доменное уведомление.
+7. Handler отображает результат или доменную ошибку в стабильный HTTP-контракт.
 
 Формат ошибки всегда одинаковый:
 
@@ -59,15 +81,16 @@ internal/api
 ## Поток WebSocket-сообщения
 
 1. Клиент подключается к `/ws?token=<jwt>`.
-2. Сервер проверяет JWT и регистрирует соединение в памяти процесса.
+2. WebSocket-адаптер проверяет JWT через `AuthService` и регистрирует соединение в памяти процесса.
 3. Клиент получает `online_list`; другие участники получают `presence`.
 4. При событии `message` сервер:
    - валидирует входной envelope;
+   - вызывает use case отправки сообщения;
    - проверяет членство отправителя в чате;
-   - выделяет следующий `seq` чата в транзакции;
+   - выделяет следующий `seq` чата в транзакции PostgreSQL;
    - сохраняет сообщение и recipient-статусы до попытки доставки;
-   - отправляет отправителю `message_saved`;
-   - рассылает `message` online-подключениям участников чата;
+   - подтверждает отправителю сохранение через `message_saved`;
+   - рассылает `message` online-подключениям участников чата через realtime-порт;
    - помечает сообщение `delivered` для пользователей, которым событие было поставлено в очередь на отправку.
 5. При повторном подключении пользователя сообщения со статусом `sent` помечаются `delivered`.
 6. Клиент отправляет `message_status` со статусом `read`, когда пользователь прочитал сообщение.

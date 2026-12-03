@@ -1,6 +1,6 @@
 # Схема данных PostgreSQL
 
-Миграции находятся в `internal/store/migrations` и применяются автоматически при запуске backend. Таблица `schema_migrations` хранит список применённых миграций.
+Миграции находятся в `internal/infrastructure/postgres/migrations` и применяются автоматически при запуске backend. Таблица `schema_migrations` хранит список применённых миграций.
 
 ## users
 
