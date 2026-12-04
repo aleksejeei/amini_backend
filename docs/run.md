@@ -2,11 +2,57 @@
 
 ## Требования
 
-- Go 1.27.4 или совместимая версия;
-- PostgreSQL 17 или совместимая версия;
-- Docker и Docker Compose — для локального запуска PostgreSQL без установки сервера на машину.
+Для полного локального запуска в контейнерах достаточно Docker и Docker Compose. Go и PostgreSQL на хосте нужны только для варианта разработки без контейнеризации backend.
 
-## Быстрый старт
+## Быстрый старт в Docker
+
+1. Соберите образ backend и запустите backend вместе с PostgreSQL:
+
+   ```bash
+   docker compose up --build -d
+   ```
+
+2. Проверьте состояние контейнеров:
+
+   ```bash
+   docker compose ps
+   ```
+
+3. Проверьте состояние сервиса:
+
+   ```bash
+   curl http://localhost:8080/health
+   ```
+
+   Ожидаемый ответ:
+
+   ```json
+   {"status":"ok"}
+   ```
+
+Backend опубликован на `127.0.0.1:8080`, PostgreSQL — на `127.0.0.1:5433` для доступа с хоста. Внутри compose-сети backend подключается к PostgreSQL по адресу `postgres:5432`. Миграции применяются автоматически при старте backend.
+
+Полезные команды:
+
+```bash
+docker compose logs -f app       # логи backend
+docker compose logs -f postgres  # логи PostgreSQL
+docker compose restart app       # перезапуск backend
+docker compose up --build -d     # пересборка и обновление backend
+docker compose down              # остановка окружения
+```
+
+Данные PostgreSQL сохраняются в named volume `amini-postgres-data` и не удаляются при обычном `docker compose down`.
+
+Порты и основные параметры можно переопределить переменными окружения Docker Compose:
+
+```bash
+HTTP_PORT=18080 POSTGRES_PORT=15433 docker compose up --build -d
+```
+
+Поддерживаются `HTTP_PORT`, `POSTGRES_PORT`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, `APP_ENV`, `JWT_SECRET`, `JWT_TTL`, `ALLOWED_ORIGINS` и `WS_MAX_MESSAGE_BYTES`. Значения по умолчанию предназначены только для локальной разработки.
+
+## Запуск backend на хосте для разработки
 
 1. Скопируйте пример конфигурации:
 
@@ -14,13 +60,11 @@
    cp .env.example .env
    ```
 
-2. Запустите PostgreSQL:
+2. Запустите только PostgreSQL:
 
    ```bash
    docker compose up -d postgres
    ```
-
-   В `docker-compose.yml` PostgreSQL внутри контейнера работает на порту `5432`, а наружу опубликован на `localhost:5433`, чтобы не конфликтовать с уже занятым локальным портом `5432`.
 
 3. Запустите backend:
 
@@ -38,12 +82,6 @@
 
    ```bash
    curl http://localhost:8080/health
-   ```
-
-   Ожидаемый ответ:
-
-   ```json
-   {"status":"ok"}
    ```
 
 Миграции применяются автоматически при старте сервера.
@@ -68,9 +106,11 @@
 ## Полезные команды
 
 ```bash
-make db-up       # запустить PostgreSQL в Docker
-make db-down     # остановить docker-compose окружение
-make run         # запустить backend
+make docker-up   # собрать и запустить backend + PostgreSQL
+make docker-down # остановить docker-compose окружение
+make docker-logs # смотреть логи backend
+make db-up       # запустить только PostgreSQL в Docker
+make run         # запустить backend на хосте
 make build       # собрать bin/amini-server
 go test ./...    # проверить компиляцию пакетов; функциональные тесты пока не добавлены
 go vet ./...     # статический анализ

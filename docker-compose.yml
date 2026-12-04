@@ -1,21 +1,64 @@
 services:
   postgres:
-    image: postgres:17-alpine
+    image: postgres:17.12-alpine3.24
     container_name: amini-postgres
     restart: unless-stopped
     environment:
-      POSTGRES_USER: amini
-      POSTGRES_PASSWORD: amini
-      POSTGRES_DB: amini
+      POSTGRES_USER: ${POSTGRES_USER:-amini}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-amini}
+      POSTGRES_DB: ${POSTGRES_DB:-amini}
     ports:
-      - "127.0.0.1:5433:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5433}:5432"
     volumes:
       - amini-postgres-data:/var/lib/postgresql/data
+    networks:
+      - amini
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U amini -d amini"]
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 5s
       timeout: 5s
       retries: 10
 
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: amini-backend:local
+    container_name: amini-backend
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      HTTP_ADDR: ":8080"
+      DATABASE_URL: "postgres://${POSTGRES_USER:-amini}:${POSTGRES_PASSWORD:-amini}@postgres:5432/${POSTGRES_DB:-amini}?sslmode=disable"
+      JWT_SECRET: ${JWT_SECRET:-amini-local-development-secret-0123456789}
+      JWT_TTL: ${JWT_TTL:-72h}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:3000,http://localhost:5173}
+      WS_MAX_MESSAGE_BYTES: ${WS_MAX_MESSAGE_BYTES:-65536}
+    ports:
+      - "127.0.0.1:${HTTP_PORT:-8080}:8080"
+    networks:
+      - amini
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 15s
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/health || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+
 volumes:
   amini-postgres-data:
+
+networks:
+  amini:
+    driver: bridge
