@@ -20,10 +20,10 @@ Backend-прототип мессенджера Amini на Go и PostgreSQL. Р�
 
 ## Быстрый запуск
 
+Полный локальный запуск backend и PostgreSQL в Docker:
+
 ```bash
-cp .env.example .env
-docker compose up -d postgres
-go run ./cmd/app
+docker compose up --build -d
 ```
 
 Проверка:
@@ -34,7 +34,7 @@ curl http://localhost:8080/health
 
 Ожидаемый ответ: `{"status":"ok"}`.
 
-Подробности: [docs/run.md](docs/run.md).
+Для разработки backend на хосте используйте `cp .env.example .env`, `docker compose up -d postgres` и `go run ./cmd/app`. Подробности: [docs/run.md](docs/run.md).
 
 ## Документация
 
