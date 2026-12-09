@@ -39,6 +39,18 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 		return fmt.Errorf("create schema_migrations: %w", err)
 	}
 
+	var usersTableExists, cleanSchema bool
+	if err := conn.QueryRow(ctx, `
+		SELECT
+			EXISTS(SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'users'),
+			EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'users' AND column_name = 'username_normalized')
+	`).Scan(&usersTableExists, &cleanSchema); err != nil {
+		return fmt.Errorf("inspect existing schema: %w", err)
+	}
+	if usersTableExists && !cleanSchema {
+		return fmt.Errorf("legacy database schema detected; MVP uses a clean schema without data migration, recreate the database/volume before starting the application")
+	}
+
 	entries, err := fs.ReadDir(migrationsFS, "migrations")
 	if err != nil {
 		return fmt.Errorf("read migrations: %w", err)

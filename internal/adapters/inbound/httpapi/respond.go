@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+
+	"amini/internal/domain"
 )
 
 type errorResponse struct {
@@ -13,8 +15,10 @@ type errorResponse struct {
 }
 
 type errorBody struct {
-	Code    string `json:"code"`
-	Message string `json:"message"`
+	Code      string                  `json:"code"`
+	Message   string                  `json:"message"`
+	RequestID string                  `json:"request_id"`
+	Details   []domain.FieldViolation `json:"details,omitempty"`
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
@@ -23,12 +27,29 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 	_ = json.NewEncoder(w).Encode(payload)
 }
 
-func writeError(w http.ResponseWriter, status int, code, message string) {
-	writeJSON(w, status, errorResponse{Error: errorBody{Code: code, Message: message}})
+func writeNoContent(w http.ResponseWriter) {
+	w.WriteHeader(http.StatusNoContent)
 }
 
-func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+func writeError(w http.ResponseWriter, r *http.Request, status int, code, message string) {
+	writeJSON(w, status, errorResponse{Error: errorBody{
+		Code:      code,
+		Message:   message,
+		RequestID: requestIDFromContext(r.Context()),
+	}})
+}
+
+func writeValidationFailure(w http.ResponseWriter, r *http.Request, validationErr *domain.ValidationError) {
+	writeJSON(w, http.StatusUnprocessableEntity, errorResponse{Error: errorBody{
+		Code:      "VALIDATION_ERROR",
+		Message:   "request validation failed",
+		RequestID: requestIDFromContext(r.Context()),
+		Details:   validationErr.Violations,
+	}})
+}
+
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any, maxBytes int64) error {
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBytes))
 	if err := decoder.Decode(dst); err != nil {
 		return fmt.Errorf("decode request body: %w", err)
 	}
@@ -36,4 +57,13 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
 		return fmt.Errorf("request body must contain exactly one JSON document")
 	}
 	return nil
+}
+
+func writeDecodeError(w http.ResponseWriter, r *http.Request, err error) {
+	var maxBytesErr *http.MaxBytesError
+	if errors.As(err, &maxBytesErr) {
+		writeError(w, r, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "request body is too large")
+		return
+	}
+	writeError(w, r, http.StatusBadRequest, "BAD_REQUEST", "request body must be valid JSON")
 }

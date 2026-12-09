@@ -12,13 +12,27 @@ import (
 )
 
 type Config struct {
-	Env               string
-	HTTPAddr          string
-	DatabaseURL       string
-	JWTSecret         string
-	JWTTTL            time.Duration
-	AllowedOrigins    []string
-	WSMaxMessageBytes int64
+	Env                   string
+	HTTPAddr              string
+	DatabaseURL           string
+	JWTSecret             string
+	AccessTTL             time.Duration
+	SessionIdleTTL        time.Duration
+	SessionAbsoluteTTL    time.Duration
+	Argon2MemoryKIB       uint32
+	Argon2Iterations      uint32
+	Argon2Parallelism     uint8
+	PasswordDenylist      []string
+	CookieSecure          bool
+	AllowedOrigins        []string
+	RegistrationRateLimit int
+	RegistrationWindow    time.Duration
+	LoginMaxAttempts      int
+	LoginWindow           time.Duration
+	LoginLockout          time.Duration
+	TrustProxyHeaders     bool
+	WSAuthTimeout         time.Duration
+	MaxJSONBodyBytes      int64
 }
 
 func Load() (Config, error) {
@@ -27,36 +41,110 @@ func Load() (Config, error) {
 	}
 
 	cfg := Config{
-		Env:               getEnv("APP_ENV", "development"),
-		HTTPAddr:          getEnv("HTTP_ADDR", ":8080"),
-		DatabaseURL:       getEnv("DATABASE_URL", "postgres://amini:amini@localhost:5433/amini?sslmode=disable"),
-		JWTSecret:         getEnv("JWT_SECRET", "dev-only-secret-change-me"),
-		JWTTTL:            72 * time.Hour,
-		AllowedOrigins:    splitCSV(firstEnv("ALLOWED_ORIGINS", "WS_ALLOWED_ORIGINS")),
-		WSMaxMessageBytes: 64 * 1024,
+		Env:                   getEnv("APP_ENV", "development"),
+		HTTPAddr:              getEnv("HTTP_ADDR", ":8080"),
+		DatabaseURL:           firstEnv("DATABASE_URL", "DB_DSN"),
+		JWTSecret:             getEnv("JWT_SECRET", "dev-only-secret-change-me"),
+		AccessTTL:             15 * time.Minute,
+		SessionIdleTTL:        8 * time.Hour,
+		SessionAbsoluteTTL:    12 * time.Hour,
+		Argon2MemoryKIB:       64 * 1024,
+		Argon2Iterations:      3,
+		Argon2Parallelism:     2,
+		PasswordDenylist:      splitCSV(os.Getenv("PASSWORD_DENYLIST")),
+		CookieSecure:          strings.EqualFold(getEnv("APP_ENV", "development"), "production"),
+		AllowedOrigins:        splitCSV(os.Getenv("ALLOWED_ORIGINS")),
+		RegistrationRateLimit: 10,
+		RegistrationWindow:    time.Hour,
+		LoginMaxAttempts:      5,
+		LoginWindow:           15 * time.Minute,
+		LoginLockout:          15 * time.Minute,
+		TrustProxyHeaders:     false,
+		WSAuthTimeout:         5 * time.Second,
+		MaxJSONBodyBytes:      1 << 20,
+	}
+	if cfg.DatabaseURL == "" {
+		cfg.DatabaseURL = "postgres://amini:amini@localhost:5433/amini?sslmode=disable"
 	}
 
-	if rawTTL := os.Getenv("JWT_TTL"); rawTTL != "" {
-		ttl, err := time.ParseDuration(rawTTL)
-		if err != nil {
-			return Config{}, fmt.Errorf("parse JWT_TTL: %w", err)
-		}
-		if ttl <= 0 {
-			return Config{}, errors.New("JWT_TTL must be positive")
-		}
-		cfg.JWTTTL = ttl
+	var err error
+	if cfg.AccessTTL, err = durationEnv("ACCESS_TTL", cfg.AccessTTL); err != nil {
+		return Config{}, err
 	}
-
-	if rawLimit := os.Getenv("WS_MAX_MESSAGE_BYTES"); rawLimit != "" {
-		limit, err := strconv.ParseInt(rawLimit, 10, 64)
-		if err != nil || limit <= 0 {
-			return Config{}, errors.New("WS_MAX_MESSAGE_BYTES must be a positive integer")
-		}
-		cfg.WSMaxMessageBytes = limit
+	if cfg.SessionIdleTTL, err = durationEnv("SESSION_IDLE_TTL", cfg.SessionIdleTTL); err != nil {
+		return Config{}, err
+	}
+	if cfg.SessionAbsoluteTTL, err = durationEnv("SESSION_ABSOLUTE_TTL", cfg.SessionAbsoluteTTL); err != nil {
+		return Config{}, err
+	}
+	if cfg.RegistrationWindow, err = durationEnv("REGISTRATION_WINDOW", cfg.RegistrationWindow); err != nil {
+		return Config{}, err
+	}
+	if cfg.LoginWindow, err = durationEnv("LOGIN_WINDOW", cfg.LoginWindow); err != nil {
+		return Config{}, err
+	}
+	if cfg.LoginLockout, err = durationEnv("LOGIN_LOCKOUT", cfg.LoginLockout); err != nil {
+		return Config{}, err
+	}
+	if cfg.WSAuthTimeout, err = durationEnv("WS_AUTH_TIMEOUT", cfg.WSAuthTimeout); err != nil {
+		return Config{}, err
+	}
+	if cfg.Argon2MemoryKIB, err = uint32Env("ARGON2_MEMORY_KIB", cfg.Argon2MemoryKIB); err != nil {
+		return Config{}, err
+	}
+	if cfg.Argon2Iterations, err = uint32Env("ARGON2_ITERATIONS", cfg.Argon2Iterations); err != nil {
+		return Config{}, err
+	}
+	parallelism, err := uint32Env("ARGON2_PARALLELISM", uint32(cfg.Argon2Parallelism))
+	if err != nil {
+		return Config{}, err
+	}
+	if parallelism == 0 || parallelism > 16 {
+		return Config{}, errors.New("ARGON2_PARALLELISM must be between 1 and 16")
+	}
+	cfg.Argon2Parallelism = uint8(parallelism)
+	if cfg.RegistrationRateLimit, err = intEnv("REGISTRATION_RATE_LIMIT", cfg.RegistrationRateLimit); err != nil {
+		return Config{}, err
+	}
+	if cfg.LoginMaxAttempts, err = intEnv("LOGIN_MAX_ATTEMPTS", cfg.LoginMaxAttempts); err != nil {
+		return Config{}, err
+	}
+	if cfg.MaxJSONBodyBytes, err = int64Env("MAX_JSON_BODY_BYTES", cfg.MaxJSONBodyBytes); err != nil {
+		return Config{}, err
+	}
+	if cfg.CookieSecure, err = boolEnv("COOKIE_SECURE", cfg.CookieSecure); err != nil {
+		return Config{}, err
+	}
+	if cfg.TrustProxyHeaders, err = boolEnv("TRUST_PROXY_HEADERS", cfg.TrustProxyHeaders); err != nil {
+		return Config{}, err
 	}
 
 	if !strings.EqualFold(cfg.Env, "development") && !strings.EqualFold(cfg.Env, "production") {
 		return Config{}, errors.New("APP_ENV must be development or production")
+	}
+	if cfg.AccessTTL <= 0 || cfg.AccessTTL > 15*time.Minute {
+		return Config{}, errors.New("ACCESS_TTL must be positive and not exceed 15m")
+	}
+	if cfg.SessionIdleTTL <= 0 || cfg.SessionIdleTTL > 8*time.Hour {
+		return Config{}, errors.New("SESSION_IDLE_TTL must be positive and not exceed 8h")
+	}
+	if cfg.SessionAbsoluteTTL <= 0 || cfg.SessionAbsoluteTTL > 12*time.Hour {
+		return Config{}, errors.New("SESSION_ABSOLUTE_TTL must be positive and not exceed 12h")
+	}
+	if cfg.SessionIdleTTL > cfg.SessionAbsoluteTTL {
+		return Config{}, errors.New("SESSION_IDLE_TTL must not exceed SESSION_ABSOLUTE_TTL")
+	}
+	if cfg.Argon2MemoryKIB < 8*1024 {
+		return Config{}, errors.New("ARGON2_MEMORY_KIB must be at least 8192")
+	}
+	if cfg.Argon2Iterations == 0 {
+		return Config{}, errors.New("ARGON2_ITERATIONS must be positive")
+	}
+	if cfg.RegistrationRateLimit <= 0 || cfg.LoginMaxAttempts <= 0 || cfg.MaxJSONBodyBytes <= 0 {
+		return Config{}, errors.New("rate limits and body limits must be positive")
+	}
+	if cfg.RegistrationWindow <= 0 || cfg.LoginWindow <= 0 || cfg.LoginLockout <= 0 || cfg.WSAuthTimeout <= 0 {
+		return Config{}, errors.New("rate-limit windows and WS_AUTH_TIMEOUT must be positive")
 	}
 
 	if strings.EqualFold(cfg.Env, "production") {
@@ -65,6 +153,9 @@ func Load() (Config, error) {
 		}
 		if len(cfg.JWTSecret) < 32 {
 			return Config{}, errors.New("JWT_SECRET must contain at least 32 bytes in production")
+		}
+		if !cfg.CookieSecure {
+			return Config{}, errors.New("COOKIE_SECURE must be true in production")
 		}
 	}
 
@@ -85,6 +176,66 @@ func firstEnv(keys ...string) string {
 		}
 	}
 	return ""
+}
+
+func durationEnv(key string, fallback time.Duration) (time.Duration, error) {
+	value := os.Getenv(key)
+	if value == "" {
+		return fallback, nil
+	}
+	parsed, err := time.ParseDuration(value)
+	if err != nil {
+		return 0, fmt.Errorf("parse %s: %w", key, err)
+	}
+	return parsed, nil
+}
+
+func intEnv(key string, fallback int) (int, error) {
+	value := os.Getenv(key)
+	if value == "" {
+		return fallback, nil
+	}
+	parsed, err := strconv.Atoi(value)
+	if err != nil {
+		return 0, fmt.Errorf("parse %s: %w", key, err)
+	}
+	return parsed, nil
+}
+
+func int64Env(key string, fallback int64) (int64, error) {
+	value := os.Getenv(key)
+	if value == "" {
+		return fallback, nil
+	}
+	parsed, err := strconv.ParseInt(value, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("parse %s: %w", key, err)
+	}
+	return parsed, nil
+}
+
+func uint32Env(key string, fallback uint32) (uint32, error) {
+	value := os.Getenv(key)
+	if value == "" {
+		return fallback, nil
+	}
+	parsed, err := strconv.ParseUint(value, 10, 32)
+	if err != nil {
+		return 0, fmt.Errorf("parse %s: %w", key, err)
+	}
+	return uint32(parsed), nil
+}
+
+func boolEnv(key string, fallback bool) (bool, error) {
+	value := os.Getenv(key)
+	if value == "" {
+		return fallback, nil
+	}
+	parsed, err := strconv.ParseBool(value)
+	if err != nil {
+		return false, fmt.Errorf("parse %s: %w", key, err)
+	}
+	return parsed, nil
 }
 
 func splitCSV(value string) []string {

@@ -1,22 +1,31 @@
 # Amini backend
 
-Backend-прототип мессенджера Amini на Go и PostgreSQL. Репозиторий содержит только серверную часть.
+Backend мессенджера Amini на Go и PostgreSQL. Репозиторий содержит только серверную часть.
 
-## Реализовано
+Итоговое MVP-ТЗ находится в [docs/TZ_AMINI_MVP.md](docs/TZ_AMINI_MVP.md) и имеет приоритет над предварительными DOCX-документами из `d/`.
 
-- регистрация и вход по `username`/`password`;
-- bcrypt-хеширование паролей;
-- JWT-аутентификация со сроком действия 72 часа по умолчанию;
-- список пользователей и публикация публичных ключей;
-- создание личных чатов без дубликатов;
-- базовое создание групповых чатов с realtime-уведомлением участников;
-- отправка и realtime-доставка сообщений через WebSocket;
-- сохранение сообщений в PostgreSQL до попытки доставки;
-- incremental-синхронизация переписки по `seq`;
-- статусы `sent`, `delivered`, `read` с read-up-to семантикой;
-- presence и список пользователей в сети;
-- идемпотентная повторная отправка по `client_message_id`;
-- opaque `payload`, метаданные шифрования и key envelopes для последующего добавления E2E-шифрования.
+## Текущий статус: этап 1
+
+Сейчас реализована безопасная identity/session/device foundation без legacy-совместимости:
+
+- регистрация с обязательным consent на обработку ПДн;
+- Argon2id-хеширование паролей; bcrypt полностью отсутствует;
+- строгая политика username/password;
+- access JWT на 15 минут с claims `sub`, `sid`, `did`, `jti`;
+- opaque refresh token в `HttpOnly; SameSite=Strict` cookie;
+- rotation refresh token и revocation session family при reuse;
+- idle/absolute session expiry;
+- привязка сессий к устройствам;
+- до 5 активных устройств на пользователя;
+- RSA-OAEP public key registry с SHA-256 fingerprint;
+- login throttling по username+IP;
+- registration rate limiting по IP;
+- append-only audit log с hash chain;
+- единый error contract с `request_id`;
+- `/healthz` и `/readyz`;
+- поиск пользователей по префиксу username.
+
+Чаты, сообщения и WebSocket в текущем этапе намеренно не регистрируются: старый plaintext/legacy прототип удалён из API, а новый encrypted message contract будет реализован на этапе 2. Пустые файлы соответствующих пакетов оставлены как точки следующей реализации.
 
 ## Быстрый запуск
 
@@ -29,44 +38,42 @@ docker compose up --build -d
 Проверка:
 
 ```bash
-curl http://localhost:8080/health
+curl http://localhost:8080/healthz
 ```
 
 Ожидаемый ответ: `{"status":"ok"}`.
 
 Для разработки backend на хосте используйте `cp .env.example .env`, `docker compose up -d postgres` и `go run ./cmd/app`. Подробности: [docs/run.md](docs/run.md).
 
+> Важно: схема БД этапа 1 несовместима со старой схемой прототипа. Миграция старых данных не поддерживается. Если в Docker volume уже есть старая БД, приложение завершится с ошибкой legacy schema; для локальной разработки volume нужно пересоздать.
+
+## Основные endpoint'ы этапа 1
+
+- `POST /register` — регистрация без auto-login;
+- `POST /login` — вход, создание/привязка устройства и выдача access token;
+- `POST /auth/refresh` — rotation refresh token и новый access token;
+- `POST /logout` — отзыв текущей сессии;
+- `POST /auth/change-password` — смена пароля и отзыв всех сессий;
+- `GET /users?q=&limit=&cursor=` — поиск пользователей по префиксу;
+- `GET /users/me` — текущий пользователь;
+- `GET /users/{user_id}/keys` — активные публичные ключи устройств пользователя;
+- `POST /devices` — замена ключа текущего session-bound устройства;
+- `GET /devices` — список устройств текущего пользователя;
+- `DELETE /devices/{device_id}` — отзыв устройства и его сессий;
+- `GET /healthz`, `GET /readyz` — health endpoints.
+
 ## Документация
 
-### Общее
-
+- [Итоговое MVP-ТЗ](docs/TZ_AMINI_MVP.md)
 - [Запуск и конфигурация](docs/run.md)
 - [Архитектура и модель работы](docs/architecture.md)
 - [Схема данных PostgreSQL](docs/database.md)
-- [WebSocket API и протокол событий](docs/websocket.md)
+- [HTTP API этапа 1](docs/routes/auth.md)
 
-### REST routes
+## Качество
 
-- [Auth routes: регистрация и вход](docs/routes/auth.md)
-- [User routes: пользователи и публичные ключи](docs/routes/users.md)
-- [Chat routes: личные и групповые чаты](docs/routes/chats.md)
-- [Message routes: история и синхронизация](docs/routes/messages.md)
-
-## Основные endpoint'ы
-
-- `POST /register` — регистрация;
-- `POST /login` — вход и выдача JWT;
-- `GET /users` — список пользователей;
-- `POST /chats/direct` — создать или получить личный чат;
-- `POST /chats/group` — создать групповой чат;
-- `GET /chats` — список чатов текущего пользователя;
-- `GET /chats/{chat_id}/messages` — история;
-- `GET /chats/{chat_id}/sync` — incremental sync;
-- `GET /history?to=<user_id>` — compatibility endpoint из ТЗ;
-- `GET /ws?token=<jwt>` — WebSocket для realtime-чатов.
-
-## Ограничения текущего прототипа
-
-Шифрование сообщений пока не выполняется: plaintext передаётся с `encryption.algorithm="none"`. При этом API и схема БД уже поддерживают opaque ciphertext, метаданные шифрования, публичные ключи и per-user key envelopes.
-
-Presence и WebSocket-подключения хранятся в памяти одного процесса. Для горизонтального масштабирования потребуется внешний broker (Redis/NATS/Kafka) и доработка доставки между экземплярами backend.
+```bash
+go test ./...
+go vet ./...
+go build ./cmd/app
+```

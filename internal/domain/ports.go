@@ -2,45 +2,104 @@ package domain
 
 import (
 	"context"
-	"encoding/json"
+	"time"
 )
 
-type CreateMessageInput struct {
-	ChatID          string
-	SenderID        string
-	ClientMessageID *string
-	ContentType     string
-	Payload         string
-	Encryption      json.RawMessage
-	KeyEnvelopes    []MessageKeyEnvelope
+type CreateUserInput struct {
+	ID                   string
+	Username             string
+	UsernameNormalized   string
+	PasswordHash         string
+	ConsentPolicyVersion string
+	ConsentAt            time.Time
+}
+
+type NewDeviceRecord struct {
+	ID             string
+	UserID         string
+	Name           string
+	PublicKey      string
+	KeyAlgorithm   string
+	KeyFingerprint string
+	CreatedAt      time.Time
+	LastSeenAt     time.Time
+}
+
+type NewSessionRecord struct {
+	ID                string
+	UserID            string
+	DeviceID          string
+	CreatedAt         time.Time
+	LastSeenAt        time.Time
+	IdleExpiresAt     time.Time
+	AbsoluteExpiresAt time.Time
+	IP                string
+	UserAgent         string
+}
+
+type NewRefreshTokenRecord struct {
+	ID        string
+	SessionID string
+	TokenHash string
+	CreatedAt time.Time
+	ExpiresAt time.Time
+}
+
+type RotateRefreshTokenInput struct {
+	PresentedTokenHash   string
+	NewToken             NewRefreshTokenRecord
+	SessionLastSeenAt    time.Time
+	SessionIdleExpiresAt time.Time
+	Now                  time.Time
+}
+
+type AuditEventInput struct {
+	OccurredAt    time.Time
+	ActorUserID   *string
+	ActorDeviceID *string
+	EventType     string
+	ObjectType    string
+	ObjectID      string
+	Result        string
+	SourceIP      string
+	UserAgent     string
+	RequestID     string
+	Metadata      map[string]any
 }
 
 type UserRepository interface {
-	CreateUser(ctx context.Context, username, passwordHash, displayName string) (User, error)
-	GetAuthUserByUsername(ctx context.Context, username string) (AuthUser, error)
+	CreateUser(ctx context.Context, input CreateUserInput) (User, error)
+	GetAuthUserByUsername(ctx context.Context, usernameNormalized string) (AuthUser, error)
 	GetUserByID(ctx context.Context, userID string) (User, error)
-	ListUsers(ctx context.Context, excludeUserID string) ([]User, error)
-	SetUserPublicKey(ctx context.Context, userID, publicKey string) (User, error)
+	SearchUsers(ctx context.Context, usernamePrefixNormalized, cursorNormalized string, limit int) ([]User, error)
+	UpdatePasswordAndRevokeSessions(ctx context.Context, userID, passwordHash, revokeReason string, revokedAt time.Time) error
 }
 
-type ChatRepository interface {
-	CreateDirectChat(ctx context.Context, creatorID, otherUserID string) (Chat, bool, error)
-	GetDirectChat(ctx context.Context, firstUserID, secondUserID string) (Chat, error)
-	CreateGroupChat(ctx context.Context, creatorID, title string, memberIDs []string) (Chat, error)
-	GetChatForUser(ctx context.Context, chatID, userID string) (Chat, error)
-	ListChatsForUser(ctx context.Context, userID string) ([]ChatSummary, error)
-	ListChatMembers(ctx context.Context, chatID string) ([]ChatMember, error)
-	IsChatMember(ctx context.Context, chatID, userID string) (bool, error)
+type DeviceRepository interface {
+	CreateSessionWithNewDevice(ctx context.Context, device NewDeviceRecord, session NewSessionRecord, refreshToken NewRefreshTokenRecord) (Device, AuthSession, error)
+	CreateSessionWithExistingDevice(ctx context.Context, deviceID string, session NewSessionRecord, refreshToken NewRefreshTokenRecord) (Device, AuthSession, error)
+	ListDevicesByUser(ctx context.Context, userID string) ([]Device, error)
+	ListActiveDevicesByUser(ctx context.Context, userID string) ([]Device, error)
+	RotateDeviceKey(ctx context.Context, userID, deviceID, name, publicKey, algorithm, fingerprint string) (Device, error)
+	RevokeDeviceAndSessions(ctx context.Context, userID, deviceID, reason string, revokedAt time.Time) (Device, error)
 }
 
-type MessageRepository interface {
-	CreateMessage(ctx context.Context, input CreateMessageInput) (Message, bool, error)
-	GetMessage(ctx context.Context, messageID string) (Message, error)
-	ListMessagesAfter(ctx context.Context, chatID, userID string, afterSeq int64, limit int) ([]Message, error)
-	ListMessagesBefore(ctx context.Context, chatID, userID string, beforeSeq int64, limit int) ([]Message, error)
-	ListMessagesPendingDelivery(ctx context.Context, userID string, limit int) ([]Message, error)
-	LatestSeq(ctx context.Context, chatID string) (int64, error)
-	UpsertReceipt(ctx context.Context, messageID, userID, status string) (MessageReceipt, error)
+type SessionRepository interface {
+	GetAuthContext(ctx context.Context, sessionID string) (AuthContext, error)
+	TouchSession(ctx context.Context, sessionID string, seenAt, idleExpiresAt time.Time) error
+	RotateRefreshToken(ctx context.Context, input RotateRefreshTokenInput) (AuthContext, error)
+	RevokeSession(ctx context.Context, sessionID, reason string, revokedAt time.Time) error
+	RevokeAllUserSessions(ctx context.Context, userID, reason string, revokedAt time.Time) error
+}
+
+type LoginAttemptRepository interface {
+	FailedLoginWindow(ctx context.Context, usernameNormalized, ip string, since time.Time) (count int, oldestFailure time.Time, err error)
+	RecordLoginAttempt(ctx context.Context, usernameNormalized, ip string, success bool) error
+	ClearLoginAttempts(ctx context.Context, usernameNormalized, ip string) error
+}
+
+type AuditRepository interface {
+	AppendAuditEvent(ctx context.Context, input AuditEventInput) error
 }
 
 type PasswordHasher interface {
@@ -48,18 +107,7 @@ type PasswordHasher interface {
 	Compare(hash, password string) bool
 }
 
-type TokenProvider interface {
-	Issue(userID string) (AuthToken, error)
-	Parse(token string) (string, error)
-}
-
-type PresenceProvider interface {
-	IsUserOnline(userID string) bool
-}
-
-type RealtimePublisher interface {
-	PublishChatCreated(chat Chat, memberIDs []string)
-	PublishMessage(message Message, memberIDs []string, excludeSessionID string) []string
-	PublishReceiptUpdate(chatID string, receipt MessageReceipt, memberIDs []string)
-	PublishPublicKeyUpdated(user User, excludeSessionID string)
+type AccessTokenProvider interface {
+	Issue(userID, sessionID, deviceID string) (AuthToken, error)
+	Parse(token string) (AccessTokenClaims, error)
 }

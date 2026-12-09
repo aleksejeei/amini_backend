@@ -13,7 +13,6 @@ import (
 
 	"amini/internal/adapters/inbound/httpapi"
 	"amini/internal/adapters/inbound/origin"
-	"amini/internal/adapters/inbound/websocket"
 	"amini/internal/adapters/outbound/postgresstore"
 	"amini/internal/adapters/outbound/security"
 	"amini/internal/application"
@@ -53,35 +52,47 @@ func run(ctx context.Context, logger *slog.Logger) error {
 	}
 
 	repository := postgresstore.New(pool)
-	passwordHasher := security.NewBcryptPasswordHasher()
-	tokenService := security.NewJWTTokenService(cfg.JWTSecret, cfg.JWTTTL)
-	realtimeHub := websocket.NewHub()
-
-	authService := application.NewAuthService(repository, passwordHasher, tokenService)
-	userService := application.NewUserService(repository, realtimeHub)
-	chatService := application.NewChatService(repository, repository, realtimeHub)
-	messageService := application.NewMessageService(repository, repository, realtimeHub, realtimeHub, logger)
+	passwordHasher := security.NewArgon2idPasswordHasher(cfg.Argon2MemoryKIB, cfg.Argon2Iterations, cfg.Argon2Parallelism)
+	tokenService := security.NewJWTAccessTokenService(cfg.JWTSecret, cfg.AccessTTL)
+	auditService := application.NewAuditService(repository)
+	authService, err := application.NewAuthService(
+		repository,
+		repository,
+		repository,
+		repository,
+		passwordHasher,
+		tokenService,
+		auditService,
+		application.AuthServiceConfig{
+			SessionIdleTTL:     cfg.SessionIdleTTL,
+			SessionAbsoluteTTL: cfg.SessionAbsoluteTTL,
+			LoginMaxAttempts:   cfg.LoginMaxAttempts,
+			LoginWindow:        cfg.LoginWindow,
+			LoginLockout:       cfg.LoginLockout,
+			PasswordDenylist:   cfg.PasswordDenylist,
+		},
+	)
+	if err != nil {
+		return fmt.Errorf("create auth service: %w", err)
+	}
+	userService := application.NewUserService(repository)
+	deviceService := application.NewDeviceService(repository, repository, auditService)
 
 	originPolicy := origin.NewPolicy(cfg.Env, cfg.AllowedOrigins)
-	websocketHandler := websocket.NewHandler(
-		originPolicy,
-		cfg.WSMaxMessageBytes,
-		authService,
-		userService,
-		messageService,
-		realtimeHub,
-		logger,
-	)
-	defer websocketHandler.Close()
-
 	apiServer := httpapi.NewServer(
 		originPolicy,
 		authService,
 		userService,
-		chatService,
-		messageService,
-		realtimeHub,
-		websocketHandler,
+		deviceService,
+		auditService,
+		repository,
+		httpapi.ServerConfig{
+			CookieSecure:          cfg.CookieSecure,
+			TrustProxyHeaders:     cfg.TrustProxyHeaders,
+			RegistrationRateLimit: cfg.RegistrationRateLimit,
+			RegistrationWindow:    cfg.RegistrationWindow,
+			MaxJSONBodyBytes:      cfg.MaxJSONBodyBytes,
+		},
 		logger,
 	)
 
@@ -89,6 +100,9 @@ func run(ctx context.Context, logger *slog.Logger) error {
 		Addr:              cfg.HTTPAddr,
 		Handler:           apiServer.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
 	serverErrors := make(chan error, 1)
@@ -103,11 +117,9 @@ func run(ctx context.Context, logger *slog.Logger) error {
 	case <-ctx.Done():
 		logger.Info("shutdown signal received")
 	case err := <-serverErrors:
-		websocketHandler.Close()
 		return err
 	}
 
-	websocketHandler.Close()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := httpServer.Shutdown(shutdownCtx); err != nil {

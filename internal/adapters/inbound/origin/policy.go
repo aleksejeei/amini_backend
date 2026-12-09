@@ -27,10 +27,5 @@ func (p Policy) Allows(origin string) bool {
 }
 
 func (p Policy) HeaderValue(origin string) string {
-	for _, allowed := range p.allowed {
-		if allowed == "*" {
-			return "*"
-		}
-	}
 	return origin
 }

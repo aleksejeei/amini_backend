@@ -1,115 +1,147 @@
 # Схема данных PostgreSQL
 
-Миграции находятся в `internal/infrastructure/postgres/migrations` и применяются автоматически при запуске backend. Таблица `schema_migrations` хранит список применённых миграций.
+Миграция `0001_init.sql` создаёт чистую MVP-схему. Обратная совместимость со старой схемой прототипа и миграция старых данных не поддерживаются.
 
-## users
+## Identity и security tables
 
-Пользователи системы.
+### `users`
 
-| Поле | Тип | Назначение |
-|---|---|---|
-| `id` | `TEXT PRIMARY KEY` | UUID пользователя. |
-| `username` | `TEXT` | Имя пользователя. Уникальность обеспечивается индексом по `lower(username)`. |
-| `password_hash` | `TEXT` | bcrypt-хеш пароля. Открытый пароль не сохраняется. |
-| `display_name` | `TEXT` | Отображаемое имя. |
-| `public_key` | `TEXT NULL` | Публичный ключ пользователя для будущего E2E-шифрования. |
-| `public_key_updated_at` | `TIMESTAMPTZ NULL` | Время последнего обновления ключа. |
-| `created_at` | `TIMESTAMPTZ` | Время регистрации. |
-| `updated_at` | `TIMESTAMPTZ` | Время последнего обновления записи. |
+Хранит учётные записи:
 
-## chats
+- `id` — UUID/string primary key;
+- `username` — исходный регистр;
+- `username_normalized` — lowercase-форма для уникальности и поиска;
+- `password_hash` — только Argon2id PHC string;
+- `status` — `active`, `blocked`, `deleted`;
+- `role` — `user`, `admin`, `auditor`;
+- `consent_policy_version`, `consent_at` — согласие на обработку ПДн;
+- timestamps создания/обновления/удаления.
 
-Чаты. Поддерживаются типы `direct` и `group`.
+Уникальность username обеспечивается `users_username_normalized_key`.
 
-| Поле | Тип | Назначение |
-|---|---|---|
-| `id` | `TEXT PRIMARY KEY` | UUID чата. |
-| `type` | `TEXT` | `direct` или `group`. |
-| `title` | `TEXT NULL` | Название группового чата. |
-| `direct_key` | `TEXT NULL UNIQUE` | Канонический ключ пары пользователей для direct-чата. |
-| `created_by` | `TEXT REFERENCES users` | Создатель чата. |
-| `created_at` | `TIMESTAMPTZ` | Время создания. |
+### `devices`
 
-Для `direct` обязателен `direct_key`, а `title` отсутствует. Для `group` обязателен `title`, а `direct_key` отсутствует.
+Устройства пользователей:
 
-## chat_members
+- публичный ключ SPKI Base64;
+- `key_algorithm = RSA-OAEP-SHA-256`;
+- SHA-256 fingerprint;
+- `last_seen_at`;
+- `revoked_at` для отзыва.
 
-Участники чатов.
+Активное устройство — устройство с `revoked_at IS NULL`. Лимит 5 активных устройств enforced application/transaction logic.
 
-| Поле | Тип | Назначение |
-|---|---|---|
-| `chat_id` | `TEXT REFERENCES chats` | Чат. |
-| `user_id` | `TEXT REFERENCES users` | Пользователь. |
-| `role` | `TEXT` | `owner`, `admin` или `member`. |
-| `joined_at` | `TIMESTAMPTZ` | Время добавления в чат. |
-| `last_read_seq` | `BIGINT` | Последний прочитанный `seq` для read-up-to синхронизации. |
+### `auth_sessions`
 
-Первичный ключ: `(chat_id, user_id)`.
+Сессии доступа:
 
-## chat_counters
+- привязка к `user_id` и `device_id`;
+- `idle_expires_at` и `absolute_expires_at`;
+- `revoked_at`/`revoke_reason`;
+- технические `ip` и `user_agent`.
 
-Счётчики последовательности сообщений по чатам.
+Access JWT содержит `sid` и `did`, поэтому middleware проверяет не только подпись JWT, но и актуальное состояние session/device/user в БД.
 
-| Поле | Тип | Назначение |
-|---|---|---|
-| `chat_id` | `TEXT PRIMARY KEY REFERENCES chats` | Чат. |
-| `last_seq` | `BIGINT` | Последний выделенный `seq` в чате. |
+### `refresh_tokens`
 
-Счётчик обновляется в той же транзакции, что и вставка сообщения. Это даёт монотонную последовательность в пределах чата и безопасную incremental-синхронизацию.
+Хранит только hash refresh token:
 
-## messages
+- `token_hash` unique;
+- `expires_at`;
+- `used_at` для rotation detection;
+- `replaced_by_token_id`;
+- `revoked_at`.
 
-Сообщения.
+Raw refresh token в БД не сохраняется.
 
-| Поле | Тип | Назначение |
-|---|---|---|
-| `id` | `TEXT PRIMARY KEY` | UUID сообщения. |
-| `chat_id` | `TEXT REFERENCES chats` | Чат. |
-| `sender_id` | `TEXT REFERENCES users` | Отправитель. |
-| `client_message_id` | `TEXT NULL` | Идемпотентный клиентский идентификатор. |
-| `seq` | `BIGINT` | Монотонная последовательность сообщения в чате. |
-| `content_type` | `TEXT` | Тип содержимого, по умолчанию `text`. |
-| `payload` | `TEXT` | Содержимое. Сейчас plaintext; после включения шифрования — opaque ciphertext/base64. |
-| `encryption` | `JSONB` | Метаданные шифрования. По умолчанию `{"algorithm":"none"}`. |
-| `created_at` | `TIMESTAMPTZ` | Время сохранения на сервере. |
-| `edited_at` | `TIMESTAMPTZ NULL` | Зарезервировано для редактирования. |
-| `deleted_at` | `TIMESTAMPTZ NULL` | Зарезервировано для удаления. |
+### `login_attempts`
 
-Индексы:
+Техническая таблица throttling входа по `username_normalized + ip`. Используется только для rate limiting; security events дополнительно попадают в audit log.
 
-- уникальный `(chat_id, seq)`;
-- `(sender_id)`;
-- уникальный `(chat_id, sender_id, client_message_id)` для непустых `client_message_id`.
+## Audit
 
-`client_message_id` позволяет безопасно повторять отправку после обрыва соединения: повтор вернёт уже сохранённое сообщение с `created=false` и не создаст дубликат.
+### `audit_log`
 
-## message_recipients
+Append-only hash-chained журнал:
 
-Статусы сообщения для каждого получателя. Строка для отправителя не создаётся.
+- `entry_sequence`;
+- actor user/device;
+- `event_type`, `object_type`, `object_id`;
+- `result`;
+- source/request metadata;
+- `metadata JSONB`;
+- `previous_hash`, `entry_hash`.
 
-| Поле | Тип | Назначение |
-|---|---|---|
-| `message_id` | `TEXT REFERENCES messages` | Сообщение. |
-| `user_id` | `TEXT REFERENCES users` | Получатель. |
-| `status` | `TEXT` | `sent`, `delivered` или `read`. |
-| `delivered_at` | `TIMESTAMPTZ NULL` | Время перехода в `delivered`. |
-| `read_at` | `TIMESTAMPTZ NULL` | Время перехода в `read`. |
-| `updated_at` | `TIMESTAMPTZ` | Время последнего обновления статуса. |
+Trigger'ы запрещают UPDATE и DELETE. Запись сериализуется advisory lock, поэтому chain не образует параллельных веток.
 
-Первичный ключ: `(message_id, user_id)`.
+В audit log запрещено записывать пароли, password hashes, access/refresh tokens, private keys, plaintext и ciphertext сообщений.
 
-Статус `read` имеет read-up-to семантику: при чтении сообщения с большим `seq` предыдущие сообщения в этом чате для того же пользователя также переводятся в `read`, а `chat_members.last_read_seq` обновляется.
+## Messaging tables для следующих этапов
 
-## message_key_envelopes
+Схема уже создана в чистом виде, но соответствующие endpoint'ы будут реализованы на этапах 2–3.
 
-Зарезервированная таблица для E2E-шифрования. Хранит ключ сообщения, зашифрованный отдельно для участника.
+### `chats`
 
-| Поле | Тип | Назначение |
-|---|---|---|
-| `message_id` | `TEXT REFERENCES messages` | Сообщение. |
-| `user_id` | `TEXT REFERENCES users` | Участник, для которого зашифрован ключ. |
-| `encrypted_key` | `TEXT` | Зашифрованный ключ сообщения. |
-| `algorithm` | `TEXT` | Алгоритм обёртывания ключа. |
-| `created_at` | `TIMESTAMPTZ` | Время сохранения. |
+- `type = direct|group`;
+- `direct_key` для детерминированного личного чата без дубликатов;
+- `title` только для групп.
 
-Первичный ключ: `(message_id, user_id)`.
+### `chat_members`
+
+- роль `owner`, `admin`, `member`;
+- `joined_at`, `left_at`;
+- `visible_from_seq` для границы видимости истории;
+- `last_read_seq` для read-up-to семантики.
+
+### `messages`
+
+Хранит только encrypted message envelope:
+
+- `sender_device_id`;
+- `client_msg_id`;
+- `chat_seq`;
+- `type = text`;
+- `ciphertext`;
+- `iv`;
+- `mentions JSONB`.
+
+Уникальность идемпотентности: `(sender_device_id, client_msg_id)`. Уникальность порядка в чате: `(chat_id, chat_seq)`.
+
+### `message_keys`
+
+Per-device wrapped keys:
+
+- `message_id`;
+- `device_id`;
+- `user_id` — денормализация для deletion/export;
+- `wrapped_key`;
+- `algorithm = RSA-OAEP-SHA-256`.
+
+### `message_statuses`
+
+Per-user статусы `sent`, `delivered`, `read`.
+
+### `device_sync_counters` и `device_events`
+
+Per-device sync stream:
+
+- у каждого устройства монотонный `sync_seq`;
+- события адресованы конкретному устройству;
+- payload не должен раскрывать wrapped keys других устройств.
+
+## Data deletion
+
+### `deletion_requests`
+
+Workflow удаления пользователя:
+
+- `requested_at`;
+- `purge_after`;
+- `status = pending|completed`;
+- `completed_at`.
+
+Детальная purge/retention логика реализуется на этапе 3–4.
+
+## Migration guard
+
+При старте backend проверяет, не является ли существующая таблица `users` legacy-схемой. Если legacy schema обнаружена, приложение не пытается мигрировать данные и завершается с явной ошибкой. Это сделано намеренно, чтобы не смешивать старые plaintext/per-user-key допущения с чистой MVP-моделью.

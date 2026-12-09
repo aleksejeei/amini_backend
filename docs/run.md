@@ -2,132 +2,147 @@
 
 ## Требования
 
-Для полного локального запуска в контейнерах достаточно Docker и Docker Compose. Go и PostgreSQL на хосте нужны только для варианта разработки без контейнеризации backend.
+Для полного локального запуска в контейнерах достаточно Docker и Docker Compose. Go и PostgreSQL на хосте нужны только для разработки без контейнеризации backend.
 
 ## Быстрый старт в Docker
 
-1. Соберите образ backend и запустите backend вместе с PostgreSQL:
+```bash
+docker compose up --build -d
+docker compose ps
+curl http://localhost:8080/healthz
+```
 
-   ```bash
-   docker compose up --build -d
-   ```
+Ожидаемый ответ:
 
-2. Проверьте состояние контейнеров:
+```json
+{"status":"ok"}
+```
 
-   ```bash
-   docker compose ps
-   ```
-
-3. Проверьте состояние сервиса:
-
-   ```bash
-   curl http://localhost:8080/health
-   ```
-
-   Ожидаемый ответ:
-
-   ```json
-   {"status":"ok"}
-   ```
-
-Backend опубликован на `127.0.0.1:8080`, PostgreSQL — на `127.0.0.1:5433` для доступа с хоста. Внутри compose-сети backend подключается к PostgreSQL по адресу `postgres:5432`. Миграции применяются автоматически при старте backend.
+Backend опубликован на `127.0.0.1:8080`, PostgreSQL — на `127.0.0.1:5433`. Миграции применяются автоматически при старте backend.
 
 Полезные команды:
 
 ```bash
-docker compose logs -f app       # логи backend
-docker compose logs -f postgres  # логи PostgreSQL
-docker compose restart app       # перезапуск backend
-docker compose up --build -d     # пересборка и обновление backend
-docker compose down              # остановка окружения
+docker compose logs -f app
+docker compose logs -f postgres
+docker compose restart app
+docker compose up --build -d
+docker compose down
 ```
 
-Данные PostgreSQL сохраняются в named volume `amini-postgres-data` и не удаляются при обычном `docker compose down`.
+Данные PostgreSQL сохраняются в named volume `amini-postgres-data`.
 
-Порты и основные параметры можно переопределить переменными окружения Docker Compose:
+### Несовместимость со старой БД
+
+Текущая схема является чистой MVP-схемой без миграции старых данных. Если volume содержит старую схему прототипа, backend остановится с ошибкой `legacy database schema detected`. Для локальной разработки пересоздайте БД/volume. Это разрушит старые локальные данные, поэтому выполняйте только осознанно:
 
 ```bash
-HTTP_PORT=18080 POSTGRES_PORT=15433 docker compose up --build -d
+docker compose down
+docker volume rm amini_backend_amini-postgres-data
+docker compose up --build -d
 ```
 
-Поддерживаются `HTTP_PORT`, `POSTGRES_PORT`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, `APP_ENV`, `JWT_SECRET`, `JWT_TTL`, `ALLOWED_ORIGINS` и `WS_MAX_MESSAGE_BYTES`. Значения по умолчанию предназначены только для локальной разработки.
+## Запуск backend на хосте
 
-## Запуск backend на хосте для разработки
+```bash
+cp .env.example .env
+docker compose up -d postgres
+go run ./cmd/app
+```
 
-1. Скопируйте пример конфигурации:
+Проверка:
 
-   ```bash
-   cp .env.example .env
-   ```
-
-2. Запустите только PostgreSQL:
-
-   ```bash
-   docker compose up -d postgres
-   ```
-
-3. Запустите backend:
-
-   ```bash
-   go run ./cmd/app
-   ```
-
-   или:
-
-   ```bash
-   make run
-   ```
-
-4. Проверьте состояние сервиса:
-
-   ```bash
-   curl http://localhost:8080/health
-   ```
-
-Миграции применяются автоматически при старте сервера.
+```bash
+curl http://localhost:8080/healthz
+curl http://localhost:8080/readyz
+```
 
 ## Конфигурация
 
-Конфигурация читается из переменных окружения. Если в текущей директории есть `.env`, он загружается автоматически; уже установленные переменные окружения имеют приоритет.
+Конфигурация читается из переменных окружения. `.env` загружается автоматически; уже установленные переменные окружения имеют приоритет.
 
-| Переменная | Значение по умолчанию | Назначение |
+| Переменная | Default | Назначение |
 |---|---:|---|
-| `APP_ENV` | `development` | Окружение: `development` или `production`. |
-| `HTTP_ADDR` | `:8080` | Адрес и порт HTTP/WebSocket сервера. |
-| `DATABASE_URL` | `postgres://amini:amini@localhost:5433/amini?sslmode=disable` | Строка подключения PostgreSQL. |
-| `JWT_SECRET` | `dev-only-secret-change-me` | Секрет подписи JWT. В `production` должен быть уникальным и содержать минимум 32 байта. |
-| `JWT_TTL` | `72h` | Срок действия JWT. Формат `time.Duration` Go, например `24h`, `72h`, `30m`. |
-| `ALLOWED_ORIGINS` | пусто | Список разрешённых Origin через запятую для CORS и WebSocket. Пустое значение разрешает все Origin только вне `production`. |
-| `WS_ALLOWED_ORIGINS` | пусто | Устаревшее имя `ALLOWED_ORIGINS`; поддерживается для совместимости. |
-| `WS_MAX_MESSAGE_BYTES` | `65536` | Максимальный размер одного WebSocket-фрейма/сообщения в байтах. |
+| `APP_ENV` | `development` | `development` или `production`. |
+| `HTTP_ADDR` | `:8080` | Адрес HTTP-сервера. |
+| `DATABASE_URL` | локальный PostgreSQL | DSN PostgreSQL. Альтернативно поддерживается `DB_DSN`. |
+| `JWT_SECRET` | `dev-only-secret-change-me` | Секрет HS256-подписи access JWT. В production обязателен, минимум 32 байта. |
+| `ACCESS_TTL` | `15m` | TTL access token. Не может превышать 15 минут. |
+| `SESSION_IDLE_TTL` | `8h` | Idle expiry session. Не может превышать 8 часов. |
+| `SESSION_ABSOLUTE_TTL` | `12h` | Absolute expiry session. Не может превышать 12 часов. |
+| `ARGON2_MEMORY_KIB` | `65536` | Память Argon2id в KiB. |
+| `ARGON2_ITERATIONS` | `3` | Число итераций Argon2id. |
+| `ARGON2_PARALLELISM` | `2` | Parallelism Argon2id, 1–16. |
+| `PASSWORD_DENYLIST` | пусто | Дополнительные запрещённые пароли через запятую. |
+| `COOKIE_SECURE` | `false` в development, `true` в production | Флаг `Secure` для refresh-cookie. В production обязан быть `true`. |
+| `ALLOWED_ORIGINS` | пусто | Разрешённые Origin через запятую. Пустое значение разрешает все Origin только в development. |
+| `TRUST_PROXY_HEADERS` | `false` | Доверять `X-Forwarded-For`/`X-Real-IP` при определении IP. Включать только за доверенным reverse proxy. |
+| `REGISTRATION_RATE_LIMIT` | `10` | Максимум регистраций с IP за окно. |
+| `REGISTRATION_WINDOW` | `1h` | Окно registration rate limit. |
+| `LOGIN_MAX_ATTEMPTS` | `5` | Число неуспешных попыток входа до блокировки. |
+| `LOGIN_WINDOW` | `15m` | Окно подсчёта неуспешных попыток. |
+| `LOGIN_LOCKOUT` | `15m` | Длительность блокировки входа. |
+| `WS_AUTH_TIMEOUT` | `5s` | Зарезервировано для WebSocket этапа 2. |
+| `MAX_JSON_BODY_BYTES` | `1048576` | Максимальный размер JSON request body. |
 
-Пример `.env` находится в `.env.example`.
+## Smoke-сценарий этапа 1
 
-## Полезные команды
+После запуска можно проверить основной flow. Для login требуется RSA public key в формате SPKI Base64. Пример генерации тестового ключа:
 
 ```bash
-make docker-up   # собрать и запустить backend + PostgreSQL
-make docker-down # остановить docker-compose окружение
-make docker-logs # смотреть логи backend
-make db-up       # запустить только PostgreSQL в Docker
-make run         # запустить backend на хосте
-make build       # собрать bin/amini-server
-go test ./...    # проверить компиляцию пакетов; функциональные тесты пока не добавлены
-go vet ./...     # статический анализ
+openssl genrsa -out /tmp/amini-device.pem 2048
+openssl rsa -in /tmp/amini-device.pem -pubout -outform DER 2>/dev/null | base64 -w0
 ```
 
-## Остановка
+Регистрация не выполняет auto-login:
 
-Сервер корректно завершает работу по `SIGINT`/`SIGTERM` (`Ctrl+C`). HTTP-сервер останавливается gracefully, активные WebSocket-соединения закрываются.
+```bash
+curl -i -X POST http://localhost:8080/register \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"alex","password":"N0thEncountered!","consent":{"accepted":true,"policy_version":"1.0"}}'
+```
 
-## Примечания для production
+Login с новым устройством сохраняет refresh-cookie в `cookies.txt`:
 
-Текущий репозиторий является backend-прототипом. Перед production-эксплуатацией необходимо как минимум:
+```bash
+curl -i -c cookies.txt -X POST http://localhost:8080/login \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"alex","password":"N0thEncountered!","device":{"name":"local-cli","public_key":"<SPKI_BASE64>","key_algorithm":"RSA-OAEP-SHA-256"}}'
+```
 
-- задать уникальный случайный `JWT_SECRET` длиной минимум 32 байта и хранить его в секрет-хранилище;
-- включить HTTPS/WSS;
-- явно ограничить `ALLOWED_ORIGINS` доверенными доменами;
-- добавить rate limiting и более строгую валидацию;
-- использовать отдельного пользователя PostgreSQL с минимально необходимыми правами;
-- настроить централизованные логи, метрики и резервное копирование;
-- провести отдельное проектирование и ревью криптографического протокола перед включением E2E-шифрования.
+Refresh использует только cookie:
+
+```bash
+curl -i -b cookies.txt -c cookies.txt -X POST http://localhost:8080/auth/refresh
+```
+
+Logout требует access token:
+
+```bash
+curl -i -X POST http://localhost:8080/logout \
+  -H 'Authorization: Bearer <ACCESS_TOKEN>'
+```
+
+## Качество
+
+```bash
+make docker-up
+make docker-down
+make docker-logs
+make db-up
+make run
+make build
+go test ./...
+go vet ./...
+go build ./cmd/app
+```
+
+## Production-примечания
+
+- задайте уникальный случайный `JWT_SECRET` минимум 32 байта;
+- используйте HTTPS и `COOKIE_SECURE=true`;
+- явно ограничьте `ALLOWED_ORIGINS`;
+- включайте `TRUST_PROXY_HEADERS=true` только за доверенным reverse proxy;
+- используйте отдельного пользователя PostgreSQL с минимальными правами;
+- не логируйте пароли, токены, ключи и ciphertext;
+- настройте централизованные логи, метрики и backup перед эксплуатацией.

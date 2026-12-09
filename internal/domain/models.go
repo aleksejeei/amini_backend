@@ -5,13 +5,32 @@ import (
 	"time"
 )
 
+type UserStatus string
+
+const (
+	UserStatusActive  UserStatus = "active"
+	UserStatusBlocked UserStatus = "blocked"
+	UserStatusDeleted UserStatus = "deleted"
+)
+
+type UserRole string
+
+const (
+	UserRoleUser    UserRole = "user"
+	UserRoleAdmin   UserRole = "admin"
+	UserRoleAuditor UserRole = "auditor"
+)
+
 type User struct {
-	ID                 string     `json:"id"`
-	Username           string     `json:"username"`
-	DisplayName        string     `json:"display_name"`
-	PublicKey          *string    `json:"public_key,omitempty"`
-	PublicKeyUpdatedAt *time.Time `json:"public_key_updated_at,omitempty"`
-	CreatedAt          time.Time  `json:"created_at"`
+	ID                   string     `json:"id"`
+	Username             string     `json:"username"`
+	UsernameNormalized   string     `json:"-"`
+	Status               UserStatus `json:"status"`
+	Role                 UserRole   `json:"role"`
+	ConsentPolicyVersion string     `json:"consent_policy_version,omitempty"`
+	ConsentAt            time.Time  `json:"consent_at,omitempty"`
+	CreatedAt            time.Time  `json:"created_at"`
+	UpdatedAt            time.Time  `json:"-"`
 }
 
 type AuthUser struct {
@@ -19,10 +38,69 @@ type AuthUser struct {
 	PasswordHash string
 }
 
+type Device struct {
+	ID             string     `json:"id"`
+	UserID         string     `json:"user_id"`
+	Name           string     `json:"name"`
+	PublicKey      string     `json:"public_key"`
+	KeyAlgorithm   string     `json:"key_algorithm"`
+	KeyFingerprint string     `json:"key_fingerprint"`
+	CreatedAt      time.Time  `json:"created_at"`
+	UpdatedAt      time.Time  `json:"-"`
+	LastSeenAt     *time.Time `json:"last_seen_at,omitempty"`
+	RevokedAt      *time.Time `json:"revoked_at,omitempty"`
+}
+
+type AuthSession struct {
+	ID                string     `json:"id"`
+	UserID            string     `json:"user_id"`
+	DeviceID          string     `json:"device_id"`
+	CreatedAt         time.Time  `json:"created_at"`
+	LastSeenAt        time.Time  `json:"last_seen_at"`
+	IdleExpiresAt     time.Time  `json:"idle_expires_at"`
+	AbsoluteExpiresAt time.Time  `json:"absolute_expires_at"`
+	RevokedAt         *time.Time `json:"revoked_at,omitempty"`
+	RevokeReason      *string    `json:"revoke_reason,omitempty"`
+	IP                string     `json:"ip,omitempty"`
+	UserAgent         string     `json:"user_agent,omitempty"`
+}
+
+type RefreshToken struct {
+	ID                string
+	SessionID         string
+	TokenHash         string
+	CreatedAt         time.Time
+	ExpiresAt         time.Time
+	UsedAt            *time.Time
+	ReplacedByTokenID *string
+	RevokedAt         *time.Time
+}
+
 type AuthToken struct {
 	Token     string
 	TokenType string
 	ExpiresAt time.Time
+}
+
+type AccessTokenClaims struct {
+	UserID    string
+	DeviceID  string
+	SessionID string
+	TokenID   string
+	IssuedAt  time.Time
+	ExpiresAt time.Time
+}
+
+type AuthContext struct {
+	User    User
+	Device  Device
+	Session AuthSession
+}
+
+type SecurityContext struct {
+	IP        string
+	UserAgent string
+	RequestID string
 }
 
 type ChatType string
@@ -32,70 +110,96 @@ const (
 	ChatTypeGroup  ChatType = "group"
 )
 
-type ChatMember struct {
-	UserID      string    `json:"user_id"`
-	Username    string    `json:"username"`
-	DisplayName string    `json:"display_name"`
-	Role        string    `json:"role"`
-	JoinedAt    time.Time `json:"joined_at"`
-	LastReadSeq int64     `json:"last_read_seq"`
-}
+type ChatMemberRole string
+
+const (
+	ChatMemberRoleOwner  ChatMemberRole = "owner"
+	ChatMemberRoleAdmin  ChatMemberRole = "admin"
+	ChatMemberRoleMember ChatMemberRole = "member"
+)
 
 type Chat struct {
-	ID        string       `json:"id"`
-	Type      ChatType     `json:"type"`
-	Title     *string      `json:"title,omitempty"`
-	CreatedBy string       `json:"created_by"`
-	CreatedAt time.Time    `json:"created_at"`
-	Members   []ChatMember `json:"members"`
+	ID        string    `json:"id"`
+	Type      ChatType  `json:"type"`
+	Title     *string   `json:"title,omitempty"`
+	CreatedBy string    `json:"created_by"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
-type ChatSummary struct {
-	ID          string       `json:"id"`
-	Type        ChatType     `json:"type"`
-	Title       *string      `json:"title,omitempty"`
-	CreatedBy   string       `json:"created_by"`
-	CreatedAt   time.Time    `json:"created_at"`
-	Members     []ChatMember `json:"members"`
-	LastMessage *Message     `json:"last_message,omitempty"`
-	UnreadCount int          `json:"unread_count"`
+type ChatMember struct {
+	ChatID         string         `json:"chat_id"`
+	UserID         string         `json:"user_id"`
+	Role           ChatMemberRole `json:"role"`
+	JoinedAt       time.Time      `json:"joined_at"`
+	LeftAt         *time.Time     `json:"left_at,omitempty"`
+	VisibleFromSeq int64          `json:"visible_from_seq"`
+	LastReadSeq    int64          `json:"last_read_seq"`
 }
 
 type Message struct {
-	ID              string               `json:"id"`
-	ChatID          string               `json:"chat_id"`
-	SenderID        string               `json:"sender_id"`
-	ClientMessageID *string              `json:"client_message_id,omitempty"`
-	Seq             int64                `json:"seq"`
-	ContentType     string               `json:"content_type"`
-	Payload         string               `json:"payload"`
-	Encryption      json.RawMessage      `json:"encryption"`
-	KeyEnvelopes    []MessageKeyEnvelope `json:"key_envelopes"`
-	Receipts        []MessageReceipt     `json:"receipts"`
-	CreatedAt       time.Time            `json:"created_at"`
+	ID             string          `json:"id"`
+	ChatID         string          `json:"chat_id"`
+	SenderID       string          `json:"sender_id"`
+	SenderDeviceID string          `json:"sender_device_id"`
+	ClientMsgID    string          `json:"client_msg_id"`
+	ChatSeq        int64           `json:"chat_seq"`
+	Type           string          `json:"type"`
+	Ciphertext     string          `json:"ciphertext"`
+	IV             string          `json:"iv"`
+	Mentions       json.RawMessage `json:"mentions"`
+	CreatedAt      time.Time       `json:"created_at"`
 }
 
-type MessageReceipt struct {
-	MessageID   string     `json:"message_id"`
-	UserID      string     `json:"user_id"`
-	Status      string     `json:"status"`
-	DeliveredAt *time.Time `json:"delivered_at,omitempty"`
-	ReadAt      *time.Time `json:"read_at,omitempty"`
-	UpdatedAt   time.Time  `json:"updated_at"`
+type MessageKey struct {
+	MessageID  string    `json:"message_id"`
+	DeviceID   string    `json:"device_id"`
+	UserID     string    `json:"user_id"`
+	WrappedKey string    `json:"wrapped_key"`
+	Algorithm  string    `json:"algorithm"`
+	CreatedAt  time.Time `json:"created_at"`
 }
 
-type MessageKeyEnvelope struct {
-	MessageID    string `json:"message_id"`
-	UserID       string `json:"user_id"`
-	EncryptedKey string `json:"encrypted_key"`
-	Algorithm    string `json:"algorithm"`
-}
+type MessageStatus string
 
 const (
-	MessageStatusSent      = "sent"
-	MessageStatusDelivered = "delivered"
-	MessageStatusRead      = "read"
+	MessageStatusSent      MessageStatus = "sent"
+	MessageStatusDelivered MessageStatus = "delivered"
+	MessageStatusRead      MessageStatus = "read"
 )
+
+type MessageReceipt struct {
+	MessageID   string        `json:"message_id"`
+	UserID      string        `json:"user_id"`
+	Status      MessageStatus `json:"status"`
+	DeliveredAt *time.Time    `json:"delivered_at,omitempty"`
+	ReadAt      *time.Time    `json:"read_at,omitempty"`
+	UpdatedAt   time.Time     `json:"updated_at"`
+}
+
+type DeviceEvent struct {
+	DeviceID  string          `json:"device_id"`
+	SyncSeq   int64           `json:"sync_seq"`
+	EventType string          `json:"event_type"`
+	Payload   json.RawMessage `json:"payload"`
+	CreatedAt time.Time       `json:"created_at"`
+}
+
+type AuditEvent struct {
+	Sequence      int64
+	OccurredAt    time.Time
+	ActorUserID   *string
+	ActorDeviceID *string
+	EventType     string
+	ObjectType    string
+	ObjectID      string
+	Result        string
+	SourceIP      string
+	UserAgent     string
+	RequestID     string
+	Metadata      map[string]any
+	PreviousHash  string
+	EntryHash     string
+}
 
 func DirectChatKey(firstUserID, secondUserID string) string {
 	if firstUserID < secondUserID {

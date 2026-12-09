@@ -1,6 +1,7 @@
 package postgresstore
 
 import (
+	"context"
 	"errors"
 
 	"amini/internal/domain"
@@ -10,9 +11,11 @@ import (
 )
 
 var (
-	_ domain.UserRepository    = (*Store)(nil)
-	_ domain.ChatRepository    = (*Store)(nil)
-	_ domain.MessageRepository = (*Store)(nil)
+	_ domain.UserRepository         = (*Store)(nil)
+	_ domain.DeviceRepository       = (*Store)(nil)
+	_ domain.SessionRepository      = (*Store)(nil)
+	_ domain.LoginAttemptRepository = (*Store)(nil)
+	_ domain.AuditRepository        = (*Store)(nil)
 )
 
 type Store struct {
@@ -21,6 +24,10 @@ type Store struct {
 
 func New(pool *pgxpool.Pool) *Store {
 	return &Store{pool: pool}
+}
+
+func (s *Store) Ping(ctx context.Context) error {
+	return s.pool.Ping(ctx)
 }
 
 func isUniqueViolation(err error) bool {

@@ -8,46 +8,20 @@ import (
 )
 
 type UserService struct {
-	users    domain.UserRepository
-	realtime domain.RealtimePublisher
+	users domain.UserRepository
 }
 
-type SetPublicKeyInput struct {
-	UserID           string
-	PublicKey        string
-	ExcludeSessionID string
+func NewUserService(users domain.UserRepository) *UserService {
+	return &UserService{users: users}
 }
 
-func NewUserService(users domain.UserRepository, realtime domain.RealtimePublisher) *UserService {
-	return &UserService{
-		users:    users,
-		realtime: realtime,
-	}
+func (s *UserService) SearchUsers(ctx context.Context, query, cursor string, limit int) ([]domain.User, error) {
+	query = normalizeUsername(strings.TrimSpace(query))
+	return s.users.SearchUsers(ctx, query, cursor, limit)
 }
 
-func (s *UserService) ListUsers(ctx context.Context, excludeUserID string) ([]domain.User, error) {
-	return s.users.ListUsers(ctx, excludeUserID)
-}
-
-func (s *UserService) SetPublicKey(ctx context.Context, input SetPublicKeyInput) (domain.User, error) {
-	input.PublicKey = strings.TrimSpace(input.PublicKey)
-	if input.PublicKey == "" {
-		return domain.User{}, domain.NewValidationError("public_key", "public_key is required")
-	}
-	if len(input.PublicKey) > 16384 {
-		return domain.User{}, domain.NewValidationError("public_key", "public_key is too long")
-	}
-
-	user, err := s.users.SetUserPublicKey(ctx, input.UserID, input.PublicKey)
-	if err != nil {
-		return domain.User{}, err
-	}
-	s.realtime.PublishPublicKeyUpdated(user, input.ExcludeSessionID)
-	return user, nil
-}
-
-func (s *UserService) GetPublicKey(ctx context.Context, userID string) (domain.User, error) {
-	if err := ValidateUUID(userID, "user_id"); err != nil {
+func (s *UserService) GetUser(ctx context.Context, userID string) (domain.User, error) {
+	if err := validateUUID(userID, "user_id"); err != nil {
 		return domain.User{}, err
 	}
 	return s.users.GetUserByID(ctx, userID)

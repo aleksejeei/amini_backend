@@ -1,161 +1,96 @@
 # Архитектура backend Amini
 
-## Назначение
+## Общая модель
 
-Backend реализует:
-
-- регистрацию и вход пользователей;
-- bcrypt-хеширование паролей;
-- выдачу и проверку JWT;
-- список пользователей и публикацию публичных ключей;
-- создание личных (`direct`) и групповых (`group`) чатов;
-- хранение сообщений в PostgreSQL;
-- синхронизацию истории по монотонному `seq`;
-- realtime-доставку сообщений, presence и статусов через WebSocket.
-
-Репозиторий содержит только backend. Клиентская часть должна использовать REST API для загрузки состояния и WebSocket API для realtime-работы чатов.
-
-## Основные слои
+Amini backend — модульный монолит на Go с PostgreSQL и чистой гексагональной архитектурой. Зависимости направлены внутрь, к `domain`; infrastructure и adapters не должны становиться источником бизнес-правил.
 
 ```text
-cmd/app
-└── composition root: конфигурация, logger, пул PostgreSQL, миграции,
-    сборка use cases и адаптеров, запуск/graceful shutdown HTTP-сервера
-
-internal/domain
-└── доменные модели, доменные ошибки и порты репозиториев/сервисов
-
-internal/application
-└── сценарии регистрации, аутентификации, пользователей, чатов и сообщений;
-    валидация бизнес-входных данных и оркестрация realtime-доставки
-
-internal/adapters/inbound/httpapi
-└── REST handlers, auth middleware, CORS и маппинг ошибок в HTTP-контракт
-
-internal/adapters/inbound/websocket
-└── WebSocket endpoint, протокол событий, connection hub и presence;
-    hub также реализует исходящий порт realtime-уведомлений приложения
-
-internal/adapters/inbound/origin
-└── общая политика проверки Origin для HTTP CORS и WebSocket
-
-internal/adapters/outbound/postgresstore
-└── PostgreSQL-реализации портов репозиториев пользователей, чатов и сообщений
-
-internal/adapters/outbound/security
-└── bcrypt password hasher и JWT token provider
-
-internal/infrastructure/config
-└── загрузка переменных окружения и .env
-
-internal/infrastructure/postgres
-└── создание пула подключений и embedded SQL-миграции
-
-internal/infrastructure/logging
-└── настройка log/slog
+cmd/app/main.go                 — composition root
+internal/
+├── domain/                     — сущности, ошибки, порты
+├── application/                — use cases и бизнес-правила
+├── adapters/
+│   ├── inbound/
+│   │   ├── httpapi/            — REST API, middleware, error contract
+│   │   ├── origin/             — Origin allowlist policy
+│   │   └── websocket/          — зарезервировано для этапа 2
+│   └── outbound/
+│       ├── postgresstore/      — PostgreSQL-репозитории и транзакции
+│       └── security/           — Argon2id и JWT adapters
+└── infrastructure/             — config, logging, PostgreSQL, migrations
 ```
 
-Зависимости направлены внутрь: входящие и исходящие адаптеры зависят от `application`/`domain`, application зависит от `domain` и не знает об HTTP, WebSocket, PostgreSQL или конкретных криптографических адаптерах, а `domain` не знает о внешних слоях. Конкретные реализации портов собираются только в `cmd/app`.
+## Текущий этап реализации
 
-## Поток HTTP-запроса
+Реализован этап 1: identity/session/device foundation. API чатов, сообщений и WebSocket временно не регистрируется. Это осознанное решение: старый plaintext/legacy прототип не сохраняется, а encrypted messaging будет реализован на чистом контракте этапа 2.
 
-1. Клиент отправляет HTTP-запрос.
-2. Для защищённых маршрутов middleware извлекает `Authorization: Bearer <token>`.
-3. `AuthService` проверяет JWT и загружает текущего пользователя через порт репозитория.
-4. Handler декодирует транспортное представление и вызывает соответствующий use case application-слоя.
-5. Use case выполняет бизнес-валидацию и обращается к портам репозиториев/инфраструктурных сервисов.
-6. PostgreSQL-адаптер выполняет SQL-операции; при необходимости realtime-порт публикует доменное уведомление.
-7. Handler отображает результат или доменную ошибку в стабильный HTTP-контракт.
+## Authentication flow
 
-Формат ошибки всегда одинаковый:
+### Регистрация
 
-```json
-{
-  "error": {
-    "code": "invalid_request",
-    "message": "human-readable description"
-  }
-}
-```
+1. HTTP handler принимает username/password/consent.
+2. Application service валидирует политику username/password и обязательное согласие.
+3. Пароль хешируется Argon2id.
+4. Пользователь сохраняется с `policy_version` и `consent_at`.
+5. Auto-login не выполняется.
 
-## Поток WebSocket-сообщения
+### Login
 
-1. Клиент подключается к `/ws?token=<jwt>`.
-2. WebSocket-адаптер проверяет JWT через `AuthService` и регистрирует соединение в памяти процесса.
-3. Клиент получает `online_list`; другие участники получают `presence`.
-4. При событии `message` сервер:
-   - валидирует входной envelope;
-   - вызывает use case отправки сообщения;
-   - проверяет членство отправителя в чате;
-   - выделяет следующий `seq` чата в транзакции PostgreSQL;
-   - сохраняет сообщение и recipient-статусы до попытки доставки;
-   - подтверждает отправителю сохранение через `message_saved`;
-   - рассылает `message` online-подключениям участников чата через realtime-порт;
-   - помечает сообщение `delivered` для пользователей, которым событие было поставлено в очередь на отправку.
-5. При повторном подключении пользователя сообщения со статусом `sent` помечаются `delivered`.
-6. Клиент отправляет `message_status` со статусом `read`, когда пользователь прочитал сообщение.
+1. Проверяется throttle по паре username+IP.
+2. Unknown username и wrong password проходят одинаковый внешний путь `AUTH_INVALID_CREDENTIALS`; для unknown username выполняется dummy Argon2id comparison.
+3. Login либо проверяет существующее активное устройство по `device_id`, либо атомарно создаёт новое устройство и первую session.
+4. Сервер создаёт:
+   - access JWT на 15 минут с `sub`, `sid`, `did`, `jti`;
+   - opaque refresh token минимум 256 бит.
+5. Refresh token возвращается только в HttpOnly cookie с path `/auth/refresh`; в БД сохраняется только SHA-256 hash.
 
-## Модель синхронизации
+### Refresh
 
-У каждого сообщения есть поле `seq`, монотонно увеличивающееся в пределах одного чата. Значение выделяется через таблицу `chat_counters` в той же транзакции, что и вставка сообщения. Блокировка строки счётчика сериализует выделение `seq` внутри чата и предотвращает потерю сообщений при incremental sync.
+1. Handler читает refresh-cookie.
+2. PostgreSQL transaction блокирует presented token row.
+3. Если token уже использован, вся session family отзывается, возвращается `TOKEN_REUSED`.
+4. Иначе presented token помечается used, создаётся новый refresh token и новый access JWT.
 
-Клиент хранит последний обработанный `last_seq` и после переподключения запрашивает:
+### Logout и password change
 
-```text
-GET /chats/{chat_id}/sync?after_seq=<last_seq>&limit=100
-```
+- logout отзывает текущую session и все refresh tokens этой session;
+- смена пароля отзывает все sessions пользователя;
+- отзыв устройства отзывает все sessions этого устройства.
 
-или WebSocket-событие `sync_chat`.
+## Devices and keys
 
-## Поддержка direct и group чатов
+Каждое устройство имеет собственный RSA public key:
 
-Схема данных и realtime-delivery уже не зависят от количества участников:
+- SPKI Base64;
+- алгоритм `RSA-OAEP-SHA-256`;
+- минимум 2048 бит;
+- SHA-256 fingerprint DER-представления SPKI.
 
-- `direct` чат имеет детерминированный `direct_key` из двух UUID, поэтому повторное создание возвращает существующий чат;
-- `group` чат имеет название и произвольный список участников;
-- сообщения рассылаются всем членам чата;
-- статусы хранятся отдельно для каждого получателя.
+На этапе 1 backend только регистрирует, заменяет и отзывает ключи. Использование ключей для encrypted envelopes появится на этапе 2.
 
-В прототипе реализовано создание группового чата и доставка сообщений. Управление составом группы после создания — следующий этап.
+## Audit log
 
-## Подготовка к шифрованию
+Audit log является append-only:
 
-Шифрование пока не включено: при plaintext-переписке клиент отправляет `encryption.algorithm = "none"`, а `payload` содержит открытый текст.
+- UPDATE и DELETE запрещены trigger'ами;
+- записи образуют hash chain через `previous_hash` и `entry_hash`;
+- запись сериализуется transaction-level advisory lock;
+- в metadata нельзя помещать пароли, токены, ключи, plaintext или ciphertext.
 
-При этом протокол и схема уже рассчитаны на добавление E2E-шифрования:
+На этапе 1 фиксируются регистрация, login success/failure, rate-limit блокировки, refresh/reuse, logout, password change и device security events.
 
-- сервер не интерпретирует `payload`; это opaque-строка, в которой позже может быть ciphertext/base64;
-- `encryption` — произвольный JSON-объект для алгоритма, IV, версии протокола и других параметров;
-- `message_key_envelopes` позволяет хранить ключ сообщения, зашифрованный отдельно для каждого участника;
-- пользователь может опубликовать публичный ключ через REST или WebSocket;
-- приватные ключи не должны передаваться на сервер.
+## Ошибки и request id
 
-Пример будущего payload:
+Все ответы проходят через единый middleware chain:
 
-```json
-{
-  "payload": "base64-ciphertext",
-  "encryption": {
-    "algorithm": "AES-256-GCM+RSA-OAEP-SHA256",
-    "iv": "base64-iv",
-    "version": 1
-  },
-  "key_envelopes": [
-    {
-      "user_id": "uuid",
-      "encrypted_key": "base64-encrypted-aes-key",
-      "algorithm": "RSA-OAEP-SHA256"
-    }
-  ]
-}
-```
+- каждый ответ получает `X-Request-Id`;
+- ошибки содержат `error.code`, `error.message`, `error.request_id`;
+- validation errors используют HTTP 422 и `details[].field`/`details[].reason`;
+- auth/token errors используют нормализованные коды из MVP-ТЗ;
+- ответы API имеют `Cache-Control: no-store` и базовые security headers.
 
-Важно: наличие полей не является полноценной гарантией E2E-безопасности. Перед production потребуется формальное описание протокола, защита от подмены ключей, модель устройств, ротация ключей, проверка отпечатков и криптографический аудит.
+## Масштабирование
 
-## Ограничения прототипа
+Текущая identity foundation не хранит in-memory состояние сессий: access validation проверяет session в PostgreSQL. Registration rate limiting пока in-memory и рассчитан на один экземпляр backend. Для горизонтального масштабирования его следует перенести в PostgreSQL/Redis.
 
-- Presence и таблица активных WebSocket-подключений хранятся в памяти одного процесса. Для нескольких экземпляров backend нужен Redis/NATS/Kafka или другой broker.
-- `delivered` означает, что сервер поставил событие в очередь на отправку в активное WebSocket-подключение; это не строгое подтверждение обработки клиентом.
-- Нет rate limiting, административных ролей, восстановления пароля, редактирования и удаления сообщений.
-- Нет управления участниками группы после создания.
-- Нет отдельного журнала изменений статусов для offline-клиентов; при необходимости клиент может перечитать окно истории с актуальными `receipts`.
+WebSocket/presence/broker будут проектироваться отдельно на этапе 2 вместе с realtime message delivery.

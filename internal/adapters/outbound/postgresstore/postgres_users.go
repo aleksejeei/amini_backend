@@ -4,10 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"amini/internal/domain"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -15,28 +15,38 @@ type rowScanner interface {
 	Scan(dest ...any) error
 }
 
+const userColumns = `id, username, username_normalized, status, role, consent_policy_version, consent_at, created_at, updated_at`
+
 func scanUser(scanner rowScanner) (domain.User, error) {
 	var user domain.User
+	var status, role string
 	err := scanner.Scan(
 		&user.ID,
 		&user.Username,
-		&user.DisplayName,
-		&user.PublicKey,
-		&user.PublicKeyUpdatedAt,
+		&user.UsernameNormalized,
+		&status,
+		&role,
+		&user.ConsentPolicyVersion,
+		&user.ConsentAt,
 		&user.CreatedAt,
+		&user.UpdatedAt,
 	)
+	user.Status = domain.UserStatus(status)
+	user.Role = domain.UserRole(role)
 	return user, err
 }
 
-const userColumns = `id, username, display_name, public_key, public_key_updated_at, created_at`
-
-func (s *Store) CreateUser(ctx context.Context, username, passwordHash, displayName string) (domain.User, error) {
-	userID := uuid.NewString()
+func (s *Store) CreateUser(ctx context.Context, input domain.CreateUserInput) (domain.User, error) {
 	user, err := scanUser(s.pool.QueryRow(ctx, `
-		INSERT INTO users (id, username, password_hash, display_name)
-		VALUES ($1, $2, $3, $4)
+		INSERT INTO users (id, username, username_normalized, password_hash, consent_policy_version, consent_at)
+		VALUES ($1, $2, $3, $4, $5, $6)
 		RETURNING `+userColumns,
-		userID, username, passwordHash, displayName,
+		input.ID,
+		input.Username,
+		input.UsernameNormalized,
+		input.PasswordHash,
+		input.ConsentPolicyVersion,
+		input.ConsentAt,
 	))
 	if err != nil {
 		if isUniqueViolation(err) {
@@ -47,19 +57,23 @@ func (s *Store) CreateUser(ctx context.Context, username, passwordHash, displayN
 	return user, nil
 }
 
-func (s *Store) GetAuthUserByUsername(ctx context.Context, username string) (domain.AuthUser, error) {
+func (s *Store) GetAuthUserByUsername(ctx context.Context, usernameNormalized string) (domain.AuthUser, error) {
 	var authUser domain.AuthUser
+	var status, role string
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, username, display_name, public_key, public_key_updated_at, created_at, password_hash
+		SELECT `+userColumns+`, password_hash
 		FROM users
-		WHERE lower(username) = lower($1)
-	`, username).Scan(
+		WHERE username_normalized = $1
+	`, usernameNormalized).Scan(
 		&authUser.ID,
 		&authUser.Username,
-		&authUser.DisplayName,
-		&authUser.PublicKey,
-		&authUser.PublicKeyUpdatedAt,
+		&authUser.UsernameNormalized,
+		&status,
+		&role,
+		&authUser.ConsentPolicyVersion,
+		&authUser.ConsentAt,
 		&authUser.CreatedAt,
+		&authUser.UpdatedAt,
 		&authUser.PasswordHash,
 	)
 	if err != nil {
@@ -68,6 +82,8 @@ func (s *Store) GetAuthUserByUsername(ctx context.Context, username string) (dom
 		}
 		return domain.AuthUser{}, fmt.Errorf("get user by username: %w", err)
 	}
+	authUser.Status = domain.UserStatus(status)
+	authUser.Role = domain.UserRole(role)
 	return authUser, nil
 }
 
@@ -86,19 +102,22 @@ func (s *Store) GetUserByID(ctx context.Context, userID string) (domain.User, er
 	return user, nil
 }
 
-func (s *Store) ListUsers(ctx context.Context, excludeUserID string) ([]domain.User, error) {
+func (s *Store) SearchUsers(ctx context.Context, usernamePrefixNormalized, cursorNormalized string, limit int) ([]domain.User, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT `+userColumns+`
 		FROM users
-		WHERE id <> $1
-		ORDER BY lower(username)
-	`, excludeUserID)
+		WHERE status = 'active'
+		  AND ($1 = '' OR starts_with(username_normalized, $1))
+		  AND ($2 = '' OR username_normalized > $2)
+		ORDER BY username_normalized, id
+		LIMIT $3
+	`, usernamePrefixNormalized, cursorNormalized, limit)
 	if err != nil {
-		return nil, fmt.Errorf("list users: %w", err)
+		return nil, fmt.Errorf("search users: %w", err)
 	}
 	defer rows.Close()
 
-	users := make([]domain.User, 0)
+	users := make([]domain.User, 0, limit)
 	for rows.Next() {
 		user, err := scanUser(rows)
 		if err != nil {
@@ -112,21 +131,30 @@ func (s *Store) ListUsers(ctx context.Context, excludeUserID string) ([]domain.U
 	return users, nil
 }
 
-func (s *Store) SetUserPublicKey(ctx context.Context, userID, publicKey string) (domain.User, error) {
-	user, err := scanUser(s.pool.QueryRow(ctx, `
-		UPDATE users
-		SET public_key = $2,
-		    public_key_updated_at = now(),
-		    updated_at = now()
-		WHERE id = $1
-		RETURNING `+userColumns,
-		userID, publicKey,
-	))
+func (s *Store) UpdatePasswordAndRevokeSessions(ctx context.Context, userID, passwordHash, revokeReason string, revokedAt time.Time) error {
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return domain.User{}, domain.ErrUserNotFound
-		}
-		return domain.User{}, fmt.Errorf("set user public key: %w", err)
+		return fmt.Errorf("begin password update transaction: %w", err)
 	}
-	return user, nil
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	commandTag, err := tx.Exec(ctx, `
+		UPDATE users
+		SET password_hash = $2,
+		    updated_at = now()
+		WHERE id = $1 AND status <> 'deleted'
+	`, userID, passwordHash)
+	if err != nil {
+		return fmt.Errorf("update password: %w", err)
+	}
+	if commandTag.RowsAffected() == 0 {
+		return domain.ErrUserNotFound
+	}
+	if err := revokeSessionsForUserTx(ctx, tx, userID, revokeReason, revokedAt); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit password update: %w", err)
+	}
+	return nil
 }

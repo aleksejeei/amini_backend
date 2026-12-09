@@ -8,38 +8,50 @@ import (
 	"amini/internal/domain"
 
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/google/uuid"
 )
 
-var _ domain.TokenProvider = (*JWTTokenService)(nil)
+var _ domain.AccessTokenProvider = (*JWTAccessTokenService)(nil)
 
-type JWTTokenService struct {
+type JWTAccessTokenService struct {
 	secret []byte
 	ttl    time.Duration
 	issuer string
 }
 
-func NewJWTTokenService(secret string, ttl time.Duration) *JWTTokenService {
-	return &JWTTokenService{
+type accessTokenJWTClaims struct {
+	DeviceID  string `json:"did"`
+	SessionID string `json:"sid"`
+	jwt.RegisteredClaims
+}
+
+func NewJWTAccessTokenService(secret string, ttl time.Duration) *JWTAccessTokenService {
+	return &JWTAccessTokenService{
 		secret: []byte(secret),
 		ttl:    ttl,
 		issuer: "amini-backend",
 	}
 }
 
-func (s *JWTTokenService) Issue(userID string) (domain.AuthToken, error) {
+func (s *JWTAccessTokenService) Issue(userID, sessionID, deviceID string) (domain.AuthToken, error) {
 	now := time.Now().UTC()
 	expiresAt := now.Add(s.ttl)
-	claims := jwt.RegisteredClaims{
-		Subject:   userID,
-		Issuer:    s.issuer,
-		IssuedAt:  jwt.NewNumericDate(now),
-		ExpiresAt: jwt.NewNumericDate(expiresAt),
+	claims := accessTokenJWTClaims{
+		DeviceID:  deviceID,
+		SessionID: sessionID,
+		RegisteredClaims: jwt.RegisteredClaims{
+			Subject:   userID,
+			ID:        uuid.NewString(),
+			Issuer:    s.issuer,
+			IssuedAt:  jwt.NewNumericDate(now),
+			ExpiresAt: jwt.NewNumericDate(expiresAt),
+		},
 	}
 
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
 	signed, err := token.SignedString(s.secret)
 	if err != nil {
-		return domain.AuthToken{}, fmt.Errorf("sign token: %w", err)
+		return domain.AuthToken{}, fmt.Errorf("sign access token: %w", err)
 	}
 
 	return domain.AuthToken{
@@ -49,8 +61,8 @@ func (s *JWTTokenService) Issue(userID string) (domain.AuthToken, error) {
 	}, nil
 }
 
-func (s *JWTTokenService) Parse(tokenString string) (string, error) {
-	claims := &jwt.RegisteredClaims{}
+func (s *JWTAccessTokenService) Parse(tokenString string) (domain.AccessTokenClaims, error) {
+	claims := &accessTokenJWTClaims{}
 	token, err := jwt.ParseWithClaims(tokenString, claims, func(token *jwt.Token) (any, error) {
 		if token.Method != jwt.SigningMethodHS256 {
 			return nil, fmt.Errorf("unexpected signing method: %s", token.Method.Alg())
@@ -58,10 +70,28 @@ func (s *JWTTokenService) Parse(tokenString string) (string, error) {
 		return s.secret, nil
 	}, jwt.WithIssuer(s.issuer))
 	if err != nil {
-		return "", err
+		if errors.Is(err, jwt.ErrTokenExpired) {
+			return domain.AccessTokenClaims{}, domain.ErrTokenExpired
+		}
+		return domain.AccessTokenClaims{}, domain.ErrInvalidToken
 	}
-	if !token.Valid || claims.Subject == "" {
-		return "", errors.New("invalid token")
+	if !token.Valid || claims.Subject == "" || claims.SessionID == "" || claims.DeviceID == "" || claims.ID == "" {
+		return domain.AccessTokenClaims{}, domain.ErrInvalidToken
 	}
-	return claims.Subject, nil
+
+	var issuedAt, expiresAt time.Time
+	if claims.IssuedAt != nil {
+		issuedAt = claims.IssuedAt.Time
+	}
+	if claims.ExpiresAt != nil {
+		expiresAt = claims.ExpiresAt.Time
+	}
+	return domain.AccessTokenClaims{
+		UserID:    claims.Subject,
+		DeviceID:  claims.DeviceID,
+		SessionID: claims.SessionID,
+		TokenID:   claims.ID,
+		IssuedAt:  issuedAt,
+		ExpiresAt: expiresAt,
+	}, nil
 }
