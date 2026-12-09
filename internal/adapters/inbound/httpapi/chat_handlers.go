@@ -95,14 +95,14 @@ func (s *Server) handleAddChatMember(w http.ResponseWriter, r *http.Request) {
 		writeValidationFailure(w, r, domain.NewValidationError("role", "must be member or admin"))
 		return
 	}
-	if err := s.chats.ChangeMembership(r.Context(), currentAuth(r).User.ID, r.PathValue("chatID"), request.UserID, "add", domain.ChatMemberRole(role)); err != nil {
+	if err := s.chats.ChangeMembership(r.Context(), currentAuth(r), r.PathValue("chatID"), request.UserID, "add", domain.ChatMemberRole(role), securityContext(r, s.config.TrustProxyHeaders)); err != nil {
 		s.writeChatError(w, r, err, "add chat member")
 		return
 	}
 	writeNoContent(w)
 }
 func (s *Server) handleRemoveChatMember(w http.ResponseWriter, r *http.Request) {
-	if err := s.chats.ChangeMembership(r.Context(), currentAuth(r).User.ID, r.PathValue("chatID"), r.PathValue("userID"), "remove", domain.ChatMemberRoleMember); err != nil {
+	if err := s.chats.ChangeMembership(r.Context(), currentAuth(r), r.PathValue("chatID"), r.PathValue("userID"), "remove", domain.ChatMemberRoleMember, securityContext(r, s.config.TrustProxyHeaders)); err != nil {
 		s.writeChatError(w, r, err, "remove chat member")
 		return
 	}
@@ -118,7 +118,7 @@ func (s *Server) handleChangeChatMemberRole(w http.ResponseWriter, r *http.Reque
 		writeValidationFailure(w, r, domain.NewValidationError("role", "must be member or admin"))
 		return
 	}
-	if err := s.chats.ChangeMembership(r.Context(), currentAuth(r).User.ID, r.PathValue("chatID"), r.PathValue("userID"), "role", domain.ChatMemberRole(request.Role)); err != nil {
+	if err := s.chats.ChangeMembership(r.Context(), currentAuth(r), r.PathValue("chatID"), r.PathValue("userID"), "role", domain.ChatMemberRole(request.Role), securityContext(r, s.config.TrustProxyHeaders)); err != nil {
 		s.writeChatError(w, r, err, "change chat member role")
 		return
 	}
@@ -128,6 +128,8 @@ func (s *Server) handleChangeChatMemberRole(w http.ResponseWriter, r *http.Reque
 func (s *Server) writeChatError(w http.ResponseWriter, r *http.Request, err error, operation string) {
 	switch {
 	case writeValidationError(w, r, err):
+	case errors.Is(err, domain.ErrAccessDenied):
+		writeError(w, r, http.StatusForbidden, "ACCESS_DENIED", "operation is not allowed")
 	case errors.Is(err, domain.ErrUserNotFound), errors.Is(err, domain.ErrChatNotFound), errors.Is(err, domain.ErrNotChatMember):
 		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "chat or user was not found")
 	default:

@@ -62,7 +62,7 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	result, err := s.messages.SendMessage(r.Context(), application.SendMessageInput{
 		UserID: authContext.User.ID, DeviceID: authContext.Device.ID, ChatID: request.ChatID, ToUserID: request.To,
 		ClientMsgID: request.ClientMsgID, Type: request.Type, Ciphertext: request.Ciphertext, IV: request.IV,
-		Keys: toKeyInputs(request.Keys), Mentions: request.Mentions, ChatResolver: s.chats,
+		Keys: toKeyInputs(request.Keys), Mentions: request.Mentions, ChatResolver: s.chats, Security: securityContext(r, s.config.TrustProxyHeaders),
 	})
 	if err != nil {
 		s.writeMessageError(w, r, err, "send message")
@@ -81,6 +81,14 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 	query := r.URL.Query()
 	chatID := strings.TrimSpace(query.Get("chat_id"))
+	if chatID == "" && strings.TrimSpace(query.Get("to")) != "" {
+		chat, err := s.chats.GetDirectChat(r.Context(), currentAuth(r).User.ID, strings.TrimSpace(query.Get("to")))
+		if err != nil {
+			s.writeMessageError(w, r, err, "resolve direct chat history")
+			return
+		}
+		chatID = chat.Chat.ID
+	}
 	if chatID == "" {
 		writeValidationFailure(w, r, domain.NewValidationError("chat_id", "is required"))
 		return
@@ -96,13 +104,8 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 	}
 	afterSeq := int64(0)
 	if raw := query.Get("cursor"); raw != "" {
-		decoded, err := base64.RawURLEncoding.DecodeString(raw)
+		parsed, err := parseHistoryCursor(raw)
 		if err != nil {
-			writeValidationFailure(w, r, domain.NewValidationError("cursor", "is invalid"))
-			return
-		}
-		parsed, err := strconv.ParseInt(string(decoded), 10, 64)
-		if err != nil || parsed < 0 {
 			writeValidationFailure(w, r, domain.NewValidationError("cursor", "is invalid"))
 			return
 		}
@@ -156,6 +159,18 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 		responses = append(responses, toMessageResponse(item))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": responses, "next_cursor": nextCursor})
+}
+
+func parseHistoryCursor(raw string) (int64, error) {
+	decoded, err := base64.RawURLEncoding.DecodeString(raw)
+	if err != nil {
+		return 0, err
+	}
+	parsed, err := strconv.ParseInt(string(decoded), 10, 64)
+	if err != nil || parsed < 0 {
+		return 0, strconv.ErrSyntax
+	}
+	return parsed, nil
 }
 
 func validateUUIDForHTTP(value string) *domain.ValidationError {

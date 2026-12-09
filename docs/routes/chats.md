@@ -1,12 +1,12 @@
 # Chat routes
 
-Текущая реализация покрывает direct chats. Group chats и membership management реализуются на следующем этапе.
-
 Все routes требуют `Authorization: Bearer <access_token>` и используют общий error contract с `X-Request-Id`.
 
 ## `POST /chats`
 
-Создаёт direct chat или возвращает уже существующий детерминированный chat для пары пользователей.
+Создаёт direct или group chat.
+
+Direct chat детерминирован парой пользователей: повторный запрос возвращает уже существующий chat без дубликата.
 
 ```json
 {
@@ -15,21 +15,32 @@
 }
 ```
 
+Group chat:
+
+```json
+{
+  "type": "group",
+  "name": "Team",
+  "member_ids": ["user-uuid"]
+}
+```
+
+Создатель группы становится `owner`. Лимит — 50 активных участников.
+
 Response `201 Created`:
 
 ```json
 {
   "chat": {
     "id": "chat-uuid",
-    "type": "direct",
+    "type": "group",
+    "title": "Team",
     "created_by": "user-uuid",
     "created_at": "2026-01-01T00:00:00Z",
-    "members": ["user-uuid", "target-user-uuid"]
+    "members": ["owner-uuid", "user-uuid"]
   }
 }
 ```
-
-`type=group` пока возвращает `422 VALIDATION_ERROR`.
 
 ## `GET /chats`
 
@@ -43,20 +54,42 @@ Response `201 Created`:
 
 Возвращает chat вместе со списком активных участников. Для неучастника возвращается `404 RESOURCE_NOT_FOUND`.
 
-## Group chats этапа 3
+## Membership management
 
-`POST /chats` также принимает:
+### `POST /chats/{chat_id}/members`
+
+Добавляет участника в group chat:
 
 ```json
-{"type":"group","name":"Team","member_ids":["user-uuid"]}
+{"user_id": "user-uuid", "role": "member"}
 ```
 
-Создатель становится `owner`. Лимит — 50 участников.
+`role` может быть `member` или `admin`; default — `member`.
 
-Membership management:
+### `DELETE /chats/{chat_id}/members/{user_id}`
 
-- `POST /chats/{chat_id}/members` — добавить участника, body `{"user_id":"uuid","role":"member|admin"}`;
-- `DELETE /chats/{chat_id}/members/{user_id}` — исключить участника;
-- `PATCH /chats/{chat_id}/members/{user_id}` — изменить роль, body `{"role":"member|admin"}`.
+Исключает участника из group chat.
 
-Новый или повторно добавленный участник видит историю только от текущего `chat_seq`. Исключённый участник не проходит membership authorization. Изменения генерируют realtime/durable `group_updated`.
+### `PATCH /chats/{chat_id}/members/{user_id}`
+
+Изменяет роль участника:
+
+```json
+{"role": "admin"}
+```
+
+## Правила доступа
+
+- управлять составом могут только `owner` и `admin`;
+- изменять роли может только `owner`;
+- нельзя изменить/исключить owner без прав owner;
+- admin не может исключить или изменить owner;
+- новый или повторно добавленный участник видит историю только от `visible_from_seq`;
+- исключённый участник не проходит membership authorization и не получает новые события чата;
+- изменения генерируют realtime/durable `group_updated` и записываются в audit log.
+
+## Ошибки
+
+- `403 ACCESS_DENIED` — роль участника не разрешает операцию;
+- `404 RESOURCE_NOT_FOUND` — chat/user не найден или пользователь не является активным участником;
+- `422 VALIDATION_ERROR` — неверный UUID, роль, тип чата или превышен лимит участников.

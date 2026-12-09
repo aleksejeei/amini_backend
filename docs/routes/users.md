@@ -1,6 +1,6 @@
 # User routes
 
-Реализованные user/device routes описаны в [HTTP API этапа 1](auth.md):
+Реализованные user/device routes описаны в [Authentication, users и devices API](auth.md):
 
 - `GET /users?q=&limit=&cursor=`
 - `GET /users/me`

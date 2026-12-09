@@ -47,6 +47,7 @@ func (s *Store) AppendAuditEvent(ctx context.Context, input domain.AuditEventInp
 	if occurredAt.IsZero() {
 		occurredAt = time.Now().UTC()
 	}
+	occurredAt = occurredAt.Round(time.Microsecond)
 	metadata := input.Metadata
 	if metadata == nil {
 		metadata = map[string]any{}
@@ -55,6 +56,12 @@ func (s *Store) AppendAuditEvent(ctx context.Context, input domain.AuditEventInp
 	if err != nil {
 		return fmt.Errorf("marshal audit metadata: %w", err)
 	}
+
+	var storedMetadata string
+	if err := tx.QueryRow(ctx, `SELECT $1::jsonb::text`, string(metadataBytes)).Scan(&storedMetadata); err != nil {
+		return fmt.Errorf("canonicalize audit metadata: %w", err)
+	}
+	metadataBytes = []byte(storedMetadata)
 
 	entryHash := computeAuditEntryHash(previousHash, sequence, occurredAt, input, metadataBytes)
 	_, err = tx.Exec(ctx, `

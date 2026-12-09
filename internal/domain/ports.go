@@ -123,7 +123,7 @@ type ChatRepository interface {
 }
 
 type MessageRepository interface {
-	SaveEncryptedMessage(ctx context.Context, input NewMessageRecord) (StoredMessage, bool, error)
+	SaveEncryptedMessage(ctx context.Context, input NewMessageRecord, eventFactories ...MessageEventFactory) (StoredMessage, bool, error)
 	ListMessages(ctx context.Context, filter MessageHistoryFilter) ([]DeviceMessage, error)
 	GetDeviceMessage(ctx context.Context, messageID, userID, deviceID string) (DeviceMessage, error)
 	MarkMessageDelivered(ctx context.Context, input MessageReceiptInput) (MessageReceipt, error)
@@ -154,4 +154,12 @@ type PrivacyRepository interface {
 
 type RetentionRepository interface {
 	CleanupRetention(ctx context.Context, cfg RetentionConfig, now time.Time) error
+}
+
+type AdminRepository interface {
+	ListUsersAdmin(ctx context.Context, limit int) ([]AdminUser, error)
+	SetUserStatus(ctx context.Context, userID string, status UserStatus, at time.Time) error
+	PromoteBootstrapAdmin(ctx context.Context, username string) (bool, error)
+	ListAuditEvents(ctx context.Context, filter AuditFilter) ([]AuditLogEntry, error)
+	VerifyAuditChain(ctx context.Context) (bool, int64, error)
 }

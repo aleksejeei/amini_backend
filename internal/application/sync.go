@@ -27,9 +27,21 @@ func (p *PersistentRealtimePublisher) PublishToDevice(deviceID string, event dom
 	}
 }
 
+func (p *PersistentRealtimePublisher) PublishLiveToDevice(deviceID string, event domain.RealtimeEvent) {
+	if p.inner != nil {
+		p.inner.PublishToDevice(deviceID, event)
+	}
+}
+
 func (p *PersistentRealtimePublisher) DisconnectDevice(deviceID, reason string) {
 	if p.inner != nil {
 		p.inner.DisconnectDevice(deviceID, reason)
+	}
+}
+
+func (p *PersistentRealtimePublisher) DisconnectUser(userID, reason string) {
+	if p.inner != nil {
+		p.inner.DisconnectUser(userID, reason)
 	}
 }
 

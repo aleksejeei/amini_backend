@@ -207,7 +207,7 @@ func (s *Store) AddChatMember(ctx context.Context, chatID, userID, actorID strin
 	_, err := s.pool.Exec(ctx, `
 		INSERT INTO chat_members(chat_id,user_id,role,joined_at,visible_from_seq) VALUES($1,$2,$3,$4,$5)
 		ON CONFLICT(chat_id,user_id) DO UPDATE SET role=EXCLUDED.role,joined_at=EXCLUDED.joined_at,left_at=NULL,visible_from_seq=EXCLUDED.visible_from_seq,last_read_seq=0
-	`, chatID, userID, string(role), at, seq)
+	`, chatID, userID, string(role), at, seq+1)
 	if err != nil {
 		return fmt.Errorf("add chat member: %w", err)
 	}

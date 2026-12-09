@@ -21,6 +21,7 @@ var (
 	_ domain.SyncEventRepository    = (*Store)(nil)
 	_ domain.PrivacyRepository      = (*Store)(nil)
 	_ domain.RetentionRepository    = (*Store)(nil)
+	_ domain.AdminRepository        = (*Store)(nil)
 )
 
 type Store struct {

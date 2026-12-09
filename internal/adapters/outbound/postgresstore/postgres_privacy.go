@@ -18,9 +18,15 @@ func (s *Store) ExportUserData(ctx context.Context, userID string) (map[string]a
 		return nil, fmt.Errorf("export user: %w", err)
 	}
 	var devices, chats, messages string
-	_ = s.pool.QueryRow(ctx, `SELECT COALESCE(json_agg(row_to_json(d))::text,'[]') FROM (SELECT id,name,public_key,key_algorithm,key_fingerprint,created_at,last_seen_at,revoked_at FROM devices WHERE user_id=$1 ORDER BY created_at)d`, userID).Scan(&devices)
-	_ = s.pool.QueryRow(ctx, `SELECT COALESCE(json_agg(row_to_json(c))::text,'[]') FROM (SELECT ch.id,ch.type,ch.title,ch.created_at,cm.role,cm.joined_at,cm.left_at,cm.visible_from_seq,cm.last_read_seq FROM chat_members cm JOIN chats ch ON ch.id=cm.chat_id WHERE cm.user_id=$1 ORDER BY cm.joined_at)c`, userID).Scan(&chats)
-	_ = s.pool.QueryRow(ctx, `SELECT COALESCE(json_agg(row_to_json(m))::text,'[]') FROM (SELECT id,chat_id,sender_device_id,client_msg_id,chat_seq,type,ciphertext,iv,mentions,created_at FROM messages WHERE sender_id=$1 ORDER BY created_at)m`, userID).Scan(&messages)
+	if err := s.pool.QueryRow(ctx, `SELECT COALESCE(json_agg(row_to_json(d))::text,'[]') FROM (SELECT id,name,public_key,key_algorithm,key_fingerprint,created_at,last_seen_at,revoked_at FROM devices WHERE user_id=$1 ORDER BY created_at)d`, userID).Scan(&devices); err != nil {
+		return nil, fmt.Errorf("export devices: %w", err)
+	}
+	if err := s.pool.QueryRow(ctx, `SELECT COALESCE(json_agg(row_to_json(c))::text,'[]') FROM (SELECT ch.id,ch.type,ch.title,ch.created_at,cm.role,cm.joined_at,cm.left_at,cm.visible_from_seq,cm.last_read_seq FROM chat_members cm JOIN chats ch ON ch.id=cm.chat_id WHERE cm.user_id=$1 ORDER BY cm.joined_at)c`, userID).Scan(&chats); err != nil {
+		return nil, fmt.Errorf("export chats: %w", err)
+	}
+	if err := s.pool.QueryRow(ctx, `SELECT COALESCE(json_agg(row_to_json(m))::text,'[]') FROM (SELECT id,chat_id,sender_device_id,client_msg_id,chat_seq,type,ciphertext,iv,mentions,created_at FROM messages WHERE sender_id=$1 ORDER BY created_at)m`, userID).Scan(&messages); err != nil {
+		return nil, fmt.Errorf("export sent messages: %w", err)
+	}
 	result["user"] = jsonRaw(user)
 	result["devices"] = jsonRaw(devices)
 	result["chats"] = jsonRaw(chats)
@@ -47,7 +53,7 @@ func (s *Store) DeleteUserNow(ctx context.Context, userID string, purgeAfter, at
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	anon := "deleted-" + userID
-	tag, err := tx.Exec(ctx, `UPDATE users SET username=$2,username_normalized=$2,status='deleted',deleted_at=$3,updated_at=now() WHERE id=$1 AND status<>'deleted'`, userID, anon, at)
+	tag, err := tx.Exec(ctx, `UPDATE users SET username=$2,username_normalized=$2,password_hash='',status='deleted',deleted_at=$3,updated_at=now() WHERE id=$1`, userID, anon, at)
 	if err != nil {
 		return fmt.Errorf("delete user: %w", err)
 	}

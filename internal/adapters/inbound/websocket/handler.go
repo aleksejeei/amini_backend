@@ -3,6 +3,7 @@ package websocket
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -160,7 +161,7 @@ func (h *Handler) handleMessage(c *client, event inboundEvent) {
 		Type: payload.Type, Ciphertext: payload.Ciphertext, IV: payload.IV, Keys: keys, Mentions: payload.Mentions, ChatResolver: h.chats,
 	})
 	if err != nil {
-		c.enqueue(errorEvent("MESSAGE_REJECTED", err.Error()))
+		c.enqueue(sanitizedErrorEvent("MESSAGE_REJECTED", err))
 		return
 	}
 	c.enqueue(outgoingEvent{Type: "message_saved", Payload: map[string]any{
@@ -176,7 +177,7 @@ func (h *Handler) handleAck(c *client, event inboundEvent) {
 		return
 	}
 	if err := h.messages.AckDelivered(context.Background(), c.userID, c.deviceID, payload.MessageID); err != nil {
-		c.enqueue(errorEvent("ACK_REJECTED", err.Error()))
+		c.enqueue(sanitizedErrorEvent("ACK_REJECTED", err))
 	}
 }
 
@@ -187,7 +188,7 @@ func (h *Handler) handleRead(c *client, event inboundEvent) {
 		return
 	}
 	if err := h.messages.MarkRead(context.Background(), c.userID, c.deviceID, payload.ChatID, payload.UpToSeq); err != nil {
-		c.enqueue(errorEvent("READ_REJECTED", err.Error()))
+		c.enqueue(sanitizedErrorEvent("READ_REJECTED", err))
 	}
 }
 
@@ -236,6 +237,22 @@ func (h *Handler) monitorTokenExpiry(c *client) {
 			continue
 		}
 		c.mu.Unlock()
+	}
+}
+
+func sanitizedErrorEvent(code string, err error) outgoingEvent {
+	var validationErr *domain.ValidationError
+	switch {
+	case errors.As(err, &validationErr):
+		return errorEvent(code, "request validation failed")
+	case errors.Is(err, domain.ErrAccessDenied):
+		return errorEvent(code, "access denied")
+	case errors.Is(err, domain.ErrChatNotFound), errors.Is(err, domain.ErrMessageNotFound):
+		return errorEvent(code, "object not found")
+	case errors.Is(err, domain.ErrConflict):
+		return errorEvent(code, "conflicting request")
+	default:
+		return errorEvent(code, "request rejected")
 	}
 }
 

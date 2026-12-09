@@ -50,6 +50,7 @@ func writeValidationFailure(w http.ResponseWriter, r *http.Request, validationEr
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, dst any, maxBytes int64) error {
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBytes))
+	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(dst); err != nil {
 		return fmt.Errorf("decode request body: %w", err)
 	}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"time"
 
@@ -35,7 +36,7 @@ func scanMessage(scanner rowScanner) (domain.Message, error) {
 
 const messageColumns = `id, chat_id, sender_id, sender_device_id, client_msg_id, chat_seq, type, ciphertext, iv, mentions, created_at`
 
-func (s *Store) SaveEncryptedMessage(ctx context.Context, input domain.NewMessageRecord) (domain.StoredMessage, bool, error) {
+func (s *Store) SaveEncryptedMessage(ctx context.Context, input domain.NewMessageRecord, eventFactories ...domain.MessageEventFactory) (domain.StoredMessage, bool, error) {
 	if existing, found, err := s.getMessageByClientID(ctx, input.SenderDeviceID, input.ClientMsgID); err != nil {
 		return domain.StoredMessage{}, false, err
 	} else if found {
@@ -122,10 +123,22 @@ func (s *Store) SaveEncryptedMessage(ctx context.Context, input domain.NewMessag
 		}
 	}
 
+	stored := domain.StoredMessage{Message: message, Keys: keys}
+	for _, factory := range eventFactories {
+		if factory == nil {
+			continue
+		}
+		for _, event := range factory(stored) {
+			if _, err := appendDeviceEventTx(ctx, tx, event.DeviceID, event.EventType, event.Payload, input.CreatedAt); err != nil {
+				return domain.StoredMessage{}, false, fmt.Errorf("append transactional device event: %w", err)
+			}
+		}
+	}
+
 	if err := tx.Commit(ctx); err != nil {
 		return domain.StoredMessage{}, false, fmt.Errorf("commit encrypted message: %w", err)
 	}
-	return domain.StoredMessage{Message: message, Keys: keys}, false, nil
+	return stored, false, nil
 }
 
 func sameEncryptedMessage(message domain.Message, input domain.NewMessageRecord) bool {
@@ -134,7 +147,16 @@ func sameEncryptedMessage(message domain.Message, input domain.NewMessageRecord)
 		message.Type == input.Type &&
 		message.Ciphertext == input.Ciphertext &&
 		message.IV == input.IV &&
-		string(message.Mentions) == string(input.Mentions)
+		sameJSONValue(message.Mentions, input.Mentions)
+}
+
+func sameJSONValue(left, right json.RawMessage) bool {
+	var leftValue any
+	var rightValue any
+	if json.Unmarshal(left, &leftValue) == nil && json.Unmarshal(right, &rightValue) == nil {
+		return reflect.DeepEqual(leftValue, rightValue)
+	}
+	return string(left) == string(right)
 }
 
 func (s *Store) getMessageByClientID(ctx context.Context, senderDeviceID, clientMessageID string) (domain.StoredMessage, bool, error) {

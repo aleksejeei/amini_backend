@@ -1,86 +1,132 @@
 # Amini backend
 
-Backend мессенджера Amini на Go и PostgreSQL. Репозиторий содержит только серверную часть.
+Backend мессенджера Amini на Go и PostgreSQL. Репозиторий содержит только серверную часть; frontend и клиентская криптография находятся вне этого репозитория.
 
-Итоговое MVP-ТЗ находится в [docs/TZ_AMINI_MVP.md](docs/TZ_AMINI_MVP.md) и имеет приоритет над предварительными DOCX-документами из `d/`.
+## Статус
 
-## Текущий статус: этап 3
+Реализован backend MVP без legacy-совместимости:
 
-Сейчас реализована безопасная identity/session/device foundation без legacy-совместимости:
+- регистрация с обязательным consent и Argon2id-хешированием паролей;
+- device-bound sessions, JWT access tokens и rotating opaque refresh tokens;
+- refresh token reuse detection с отзывом session family;
+- RSA-OAEP public key registry для устройств;
+- encrypted direct и group messaging без plaintext-режима;
+- exact-match per-device key envelopes и идемпотентность по `client_msg_id`;
+- group roles, membership boundaries и fan-out validation;
+- WebSocket auth внутри соединения, realtime delivery, statuses и presence;
+- durable per-device sync stream через `GET /sync`;
+- unread counters и neutral notifications без ciphertext/keys;
+- export/delete пользователя и retention cleanup;
+- admin/auditor roles, user lifecycle и append-only hash-chained audit;
+- Prometheus-compatible `/metrics` для внутренней сети;
+- encrypted backup/restore scripts и Caddy TLS profile;
+- security headers, strict CORS/Origin validation, body limits, timeouts и rate limiting.
 
-- регистрация с обязательным consent на обработку ПДн;
-- Argon2id-хеширование паролей; bcrypt полностью отсутствует;
-- строгая политика username/password;
-- access JWT на 15 минут с claims `sub`, `sid`, `did`, `jti`;
-- opaque refresh token в `HttpOnly; SameSite=Strict` cookie;
-- rotation refresh token и revocation session family при reuse;
-- idle/absolute session expiry;
-- привязка сессий к устройствам;
-- до 5 активных устройств на пользователя;
-- RSA-OAEP public key registry с SHA-256 fingerprint;
-- login throttling по username+IP;
-- registration rate limiting по IP;
-- append-only audit log с hash chain;
-- единый error contract с `request_id`;
-- `/healthz` и `/readyz`;
-- поиск пользователей по префиксу username.
-
-Дополнительно реализован чистый encrypted messaging contract для direct chats: детерминированные direct chats, ciphertext-only сообщения, exact-match per-device key envelopes, идемпотентность по `client_msg_id`, история с per-device filtering и WebSocket auth внутри соединения. Реализованы group chats, membership boundaries, durable per-device sync stream, unread/neutral notifications, export/delete и retention cleanup worker.
+bcrypt, старые API aliases, plaintext compatibility mode и миграция старых данных отсутствуют намеренно. БД должна создаваться по чистой MVP-схеме.
 
 ## Быстрый запуск
 
-Полный локальный запуск backend и PostgreSQL в Docker:
-
 ```bash
 docker compose up --build -d
-```
-
-Проверка:
-
-```bash
 curl http://localhost:8080/healthz
 ```
 
 Ожидаемый ответ: `{"status":"ok"}`.
 
-Для разработки backend на хосте используйте `cp .env.example .env`, `docker compose up -d postgres` и `go run ./cmd/app`. Подробности: [docs/run.md](docs/run.md).
+Для HTTPS/WSS через Caddy:
 
-> Важно: схема БД этапа 1 несовместима со старой схемой прототипа. Миграция старых данных не поддерживается. Если в Docker volume уже есть старая БД, приложение завершится с ошибкой legacy schema; для локальной разработки volume нужно пересоздать.
+```bash
+docker compose --profile tls up --build -d
+```
+
+Для разработки backend на хосте:
+
+```bash
+cp .env.example .env
+docker compose up -d postgres
+go run ./cmd/app
+```
+
+Подробности: [docs/run.md](docs/run.md).
+
+> Если Docker volume содержит старую схему прототипа, приложение остановится с ошибкой legacy schema. Миграции старых данных нет; volume/БД нужно пересоздать.
 
 ## Основные endpoint'ы
 
-- `POST /register` — регистрация без auto-login;
-- `POST /login` — вход, создание/привязка устройства и выдача access token;
-- `POST /auth/refresh` — rotation refresh token и новый access token;
-- `POST /logout` — отзыв текущей сессии;
-- `POST /auth/change-password` — смена пароля и отзыв всех сессий;
-- `GET /users?q=&limit=&cursor=` — поиск пользователей по префиксу;
-- `GET /users/me` — текущий пользователь;
-- `GET /users/{user_id}/keys` — активные публичные ключи устройств пользователя;
-- `POST /devices` — замена ключа текущего session-bound устройства;
-- `GET /devices` — список устройств текущего пользователя;
-- `DELETE /devices/{device_id}` — отзыв устройства и его сессий;
-- `POST /chats`, `GET /chats`, `GET /chats/{chat_id}` — direct chats;
-- `POST /chats/{chat_id}/messages` — REST fallback отправки encrypted message;
-- `GET /history?chat_id=...` — keyset pagination истории с per-device envelope filtering;
-- `GET /ws` — WebSocket с auth внутри соединения;
-- `GET /healthz`, `GET /readyz` — health endpoints.
+Authentication/users/devices:
 
-## Документация
+- `POST /register`, `POST /login`, `POST /auth/refresh`, `POST /logout`;
+- `POST /auth/change-password`;
+- `GET /users`, `GET /users/me`, `GET /users/{user_id}/keys`;
+- `GET /devices`, `POST /devices`, `DELETE /devices/{device_id}`.
 
-- [Итоговое MVP-ТЗ](docs/TZ_AMINI_MVP.md)
-- [Запуск и конфигурация](docs/run.md)
-- [Архитектура и модель работы](docs/architecture.md)
-- [Схема данных PostgreSQL](docs/database.md)
-- [HTTP API этапа 1](docs/routes/auth.md)
-- [Chat routes](docs/routes/chats.md)
-- [Message routes](docs/routes/messages.md)
-- [WebSocket API](docs/websocket.md)
+Chats/messages/sync:
 
-## Качество
+- `POST /chats`, `GET /chats`, `GET /chats/{chat_id}`;
+- `POST /chats/{chat_id}/members`, `DELETE /chats/{chat_id}/members/{user_id}`, `PATCH /chats/{chat_id}/members/{user_id}`;
+- `POST /chats/{chat_id}/messages`;
+- `GET /history?chat_id=...` или `GET /history?to=...`;
+- `GET /sync?since_seq=...`;
+- `GET /ws`.
+
+Privacy/admin/operations:
+
+- `GET /me/export`, `DELETE /me`;
+- `GET /admin/users`;
+- `POST /admin/users/{user_id}/block|unblock|delete`;
+- `GET /audit`, `GET /audit/verify`, `GET /admin/metrics`;
+- `GET /healthz`, `GET /readyz`, `GET /metrics`.
+
+## Backup
+
+```bash
+export BACKUP_PASSPHRASE='long-random-passphrase'
+make backup
+make restore-test BACKUP_FILE=backups/amini-<timestamp>.dump.enc RESTORE_DB=amini_restore_test
+```
+
+Backup шифруется passphrase и хранится 35 дней по умолчанию. Подробный restore drill: [docs/backup.md](docs/backup.md).
+
+## Проверки
 
 ```bash
 go test ./...
 go vet ./...
 go build ./cmd/app
+docker compose config
 ```
+
+Smoke-сценарий против запущенного backend:
+
+```bash
+make smoke
+```
+
+PostgreSQL integration tests пропускаются без disposable test database. Для запуска:
+
+```bash
+export AMINI_TEST_DATABASE_URL='postgres://amini:amini@localhost:5433/amini_test?sslmode=disable'
+make test-integration
+```
+
+Тесты создают случайную схему внутри этой БД и удаляют её после выполнения.
+
+## Документация
+
+- [Запуск и конфигурация](docs/run.md)
+- [Архитектура](docs/architecture.md)
+- [Схема данных](docs/database.md)
+- [Authentication/users/devices API](docs/routes/auth.md)
+- [Chats API](docs/routes/chats.md)
+- [Messages/sync/privacy API](docs/routes/messages.md)
+- [Admin/audit API](docs/routes/admin.md)
+- [WebSocket protocol](docs/websocket.md)
+- [TLS profile](docs/tls.md)
+- [Backup/restore](docs/backup.md)
+
+## Ограничения MVP
+
+- realtime hub и in-memory rate limiting рассчитаны на один backend instance;
+- серверный full-text search по содержимому сообщений невозможен в E2E-модели;
+- новое устройство не получает старую историю без wrapped keys;
+- attachments, Web Push, QR verification, WAL/PITR и horizontal scaling вне MVP.

@@ -229,6 +229,14 @@ type MessageKeyInput struct {
 	Algorithm  string
 }
 
+type NewDeviceEventRecord struct {
+	DeviceID  string
+	EventType string
+	Payload   json.RawMessage
+}
+
+type MessageEventFactory func(stored StoredMessage) []NewDeviceEventRecord
+
 type NewMessageRecord struct {
 	ID             string
 	ChatID         string
@@ -282,6 +290,7 @@ type RealtimeEvent struct {
 type RealtimePublisher interface {
 	PublishToDevice(deviceID string, event RealtimeEvent)
 	DisconnectDevice(deviceID string, reason string)
+	DisconnectUser(userID string, reason string)
 }
 
 type CreateGroupChatInput struct {
@@ -304,4 +313,33 @@ type RetentionConfig struct {
 	MessageTTL      time.Duration
 	DeviceEventTTL  time.Duration
 	SessionGraceTTL time.Duration
+}
+
+type AuditLogEntry struct {
+	Sequence   int64           `json:"sequence"`
+	OccurredAt time.Time       `json:"occurred_at"`
+	EventType  string          `json:"event_type"`
+	ObjectType string          `json:"object_type,omitempty"`
+	ObjectID   string          `json:"object_id,omitempty"`
+	Result     string          `json:"result"`
+	RequestID  string          `json:"request_id,omitempty"`
+	Metadata   json.RawMessage `json:"metadata"`
+	EntryHash  string          `json:"entry_hash"`
+}
+
+type AdminUser struct {
+	User
+	DeletedAt *time.Time `json:"deleted_at,omitempty"`
+}
+
+type AuditFilter struct {
+	ActorUserID string
+	EventType   string
+	ObjectType  string
+	ObjectID    string
+	RequestID   string
+	From        *time.Time
+	Until       *time.Time
+	BeforeSeq   int64
+	Limit       int
 }

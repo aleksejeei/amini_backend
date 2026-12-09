@@ -1,4 +1,4 @@
-# HTTP API этапа 1
+# Authentication, users и devices API
 
 Документ описывает реализованные endpoint'ы identity/session/device foundation. Формат полей — `snake_case`, время — RFC3339 UTC.
 

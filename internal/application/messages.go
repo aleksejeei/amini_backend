@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"sort"
 	"strings"
 	"time"
 
@@ -23,6 +24,7 @@ type MessageService struct {
 
 type SendMessageInput struct {
 	UserID       string
+	Security     domain.SecurityContext
 	DeviceID     string
 	ChatID       string
 	ToUserID     string
@@ -57,6 +59,7 @@ func (s *MessageService) SendMessage(ctx context.Context, input SendMessageInput
 		input.Keys[index].WrappedKey = strings.TrimSpace(input.Keys[index].WrappedKey)
 		input.Keys[index].Algorithm = strings.TrimSpace(input.Keys[index].Algorithm)
 	}
+	sort.Slice(input.Keys, func(i, j int) bool { return input.Keys[i].DeviceID < input.Keys[j].DeviceID })
 	var chat domain.ChatWithMembers
 	var err error
 	if chatID != "" {
@@ -71,7 +74,7 @@ func (s *MessageService) SendMessage(ctx context.Context, input SendMessageInput
 		if err := validateUUID(strings.TrimSpace(input.ToUserID), "to"); err != nil {
 			return SendMessageResult{}, err
 		}
-		chat, err = input.ChatResolver.CreateDirectChat(ctx, input.UserID, strings.TrimSpace(input.ToUserID), domain.SecurityContext{})
+		chat, err = input.ChatResolver.CreateDirectChat(ctx, input.UserID, strings.TrimSpace(input.ToUserID), input.Security)
 	}
 	if err != nil {
 		return SendMessageResult{}, err
@@ -114,13 +117,17 @@ func (s *MessageService) SendMessage(ctx context.Context, input SendMessageInput
 		IV: strings.TrimSpace(input.IV), Mentions: mentionsJSON, CreatedAt: time.Now().UTC(), Keys: input.Keys,
 		ParticipantIDs: participantIDs,
 	}
-	stored, duplicate, err := s.messages.SaveEncryptedMessage(ctx, record)
+	stored, duplicate, err := s.messages.SaveEncryptedMessage(ctx, record, func(stored domain.StoredMessage) []domain.NewDeviceEventRecord {
+		return buildMessageDeviceEvents(stored, input.UserID, input.DeviceID)
+	})
 	if err != nil {
 		return SendMessageResult{}, err
 	}
 	result := SendMessageResult{Stored: stored, Chat: chat, Duplicate: duplicate}
 	if !duplicate {
-		s.publishMessage(savedMessagePayload(stored, ""), input.UserID, input.DeviceID, stored.Keys)
+		events := buildMessageDeviceEvents(stored, input.UserID, input.DeviceID)
+		s.publishLiveEvents(events)
+		s.publishUnreadUpdates(savedMessagePayload(stored, ""), input.UserID, stored.Keys)
 	}
 	return result, nil
 }
@@ -204,21 +211,58 @@ func savedMessagePayload(stored domain.StoredMessage, deviceID string) map[strin
 	return payload
 }
 
-func (s *MessageService) publishMessage(basePayload map[string]any, senderID, senderDeviceID string, keys []domain.MessageKey) {
+func buildMessageDeviceEvents(stored domain.StoredMessage, senderID, senderDeviceID string) []domain.NewDeviceEventRecord {
+	basePayload := savedMessagePayload(stored, "")
+	events := make([]domain.NewDeviceEventRecord, 0, len(stored.Keys)*2)
+	for _, key := range stored.Keys {
+		payload := clonePayload(basePayload)
+		payload["key"] = map[string]any{"device_id": key.DeviceID, "wrapped_key": key.WrappedKey, "algorithm": key.Algorithm}
+		eventType := "message"
+		if key.UserID == senderID {
+			if key.DeviceID == senderDeviceID {
+				continue
+			}
+			eventType = "message_sync"
+		}
+		if encoded, err := json.Marshal(payload); err == nil {
+			events = append(events, domain.NewDeviceEventRecord{DeviceID: key.DeviceID, EventType: eventType, Payload: encoded})
+		}
+		if key.UserID != senderID {
+			notification := map[string]any{"chat_id": basePayload["chat_id"], "message_id": basePayload["id"], "sender_id": senderID, "priority": "normal"}
+			if encoded, err := json.Marshal(notification); err == nil {
+				events = append(events, domain.NewDeviceEventRecord{DeviceID: key.DeviceID, EventType: "notification", Payload: encoded})
+			}
+		}
+	}
+	return events
+}
+
+func (s *MessageService) publishLiveEvents(events []domain.NewDeviceEventRecord) {
 	if s.publisher == nil {
 		return
 	}
-	for _, key := range keys {
-		payload := clonePayload(basePayload)
-		payload["key"] = map[string]any{"device_id": key.DeviceID, "wrapped_key": key.WrappedKey, "algorithm": key.Algorithm}
-		if key.UserID == senderID {
-			if key.DeviceID != senderDeviceID {
-				s.publisher.PublishToDevice(key.DeviceID, domain.RealtimeEvent{Type: "message_sync", Payload: payload})
-			}
-			continue
-		}
-		s.publisher.PublishToDevice(key.DeviceID, domain.RealtimeEvent{Type: "message", Payload: payload})
+	type livePublisher interface {
+		PublishLiveToDevice(deviceID string, event domain.RealtimeEvent)
 	}
+	for _, event := range events {
+		var payload any
+		if err := json.Unmarshal(event.Payload, &payload); err != nil {
+			payload = map[string]any{}
+		}
+		realtimeEvent := domain.RealtimeEvent{Type: event.EventType, Payload: payload}
+		if live, ok := s.publisher.(livePublisher); ok {
+			live.PublishLiveToDevice(event.DeviceID, realtimeEvent)
+		} else {
+			s.publisher.PublishToDevice(event.DeviceID, realtimeEvent)
+		}
+	}
+}
+
+func (s *MessageService) publishUnreadUpdates(basePayload map[string]any, senderID string, keys []domain.MessageKey) {
+	if s.publisher == nil {
+		return
+	}
+	_ = basePayload
 	notified := make(map[string]bool)
 	for _, key := range keys {
 		if key.UserID == senderID || notified[key.UserID] {
@@ -230,11 +274,9 @@ func (s *MessageService) publishMessage(basePayload map[string]any, senderID, se
 			continue
 		}
 		for _, target := range keys {
-			if target.UserID != key.UserID {
-				continue
+			if target.UserID == key.UserID {
+				s.publisher.PublishToDevice(target.DeviceID, domain.RealtimeEvent{Type: "unread_update", Payload: map[string]any{"unread_count": count}})
 			}
-			s.publisher.PublishToDevice(target.DeviceID, domain.RealtimeEvent{Type: "unread_update", Payload: map[string]any{"unread_count": count}})
-			s.publisher.PublishToDevice(target.DeviceID, domain.RealtimeEvent{Type: "notification", Payload: map[string]any{"chat_id": basePayload["chat_id"], "message_id": basePayload["id"], "sender_id": senderID, "priority": "normal"}})
 		}
 	}
 }

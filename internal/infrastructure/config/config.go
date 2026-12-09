@@ -3,6 +3,8 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -12,30 +14,34 @@ import (
 )
 
 type Config struct {
-	Env                   string
-	HTTPAddr              string
-	DatabaseURL           string
-	JWTSecret             string
-	AccessTTL             time.Duration
-	SessionIdleTTL        time.Duration
-	SessionAbsoluteTTL    time.Duration
-	Argon2MemoryKIB       uint32
-	Argon2Iterations      uint32
-	Argon2Parallelism     uint8
-	PasswordDenylist      []string
-	CookieSecure          bool
-	AllowedOrigins        []string
-	RegistrationRateLimit int
-	RegistrationWindow    time.Duration
-	LoginMaxAttempts      int
-	LoginWindow           time.Duration
-	LoginLockout          time.Duration
-	TrustProxyHeaders     bool
-	WSAuthTimeout         time.Duration
-	MaxJSONBodyBytes      int64
-	MessageRetention      time.Duration
-	DeviceEventRetention  time.Duration
-	SessionRetentionGrace time.Duration
+	Env                    string
+	HTTPAddr               string
+	DatabaseURL            string
+	JWTSecret              string
+	AccessTTL              time.Duration
+	SessionIdleTTL         time.Duration
+	SessionAbsoluteTTL     time.Duration
+	Argon2MemoryKIB        uint32
+	Argon2Iterations       uint32
+	Argon2Parallelism      uint8
+	PasswordDenylist       []string
+	CookieSecure           bool
+	AllowedOrigins         []string
+	RegistrationRateLimit  int
+	RegistrationWindow     time.Duration
+	HTTPRateLimit          int
+	HTTPRateWindow         time.Duration
+	LoginMaxAttempts       int
+	LoginWindow            time.Duration
+	LoginLockout           time.Duration
+	TrustProxyHeaders      bool
+	WSAuthTimeout          time.Duration
+	MaxJSONBodyBytes       int64
+	MetricsAllowedCIDRs    []string
+	AdminBootstrapUsername string
+	MessageRetention       time.Duration
+	DeviceEventRetention   time.Duration
+	SessionRetentionGrace  time.Duration
 }
 
 func Load() (Config, error) {
@@ -44,30 +50,34 @@ func Load() (Config, error) {
 	}
 
 	cfg := Config{
-		Env:                   getEnv("APP_ENV", "development"),
-		HTTPAddr:              getEnv("HTTP_ADDR", ":8080"),
-		DatabaseURL:           firstEnv("DATABASE_URL", "DB_DSN"),
-		JWTSecret:             getEnv("JWT_SECRET", "dev-only-secret-change-me"),
-		AccessTTL:             15 * time.Minute,
-		SessionIdleTTL:        8 * time.Hour,
-		SessionAbsoluteTTL:    12 * time.Hour,
-		Argon2MemoryKIB:       64 * 1024,
-		Argon2Iterations:      3,
-		Argon2Parallelism:     2,
-		PasswordDenylist:      splitCSV(os.Getenv("PASSWORD_DENYLIST")),
-		CookieSecure:          strings.EqualFold(getEnv("APP_ENV", "development"), "production"),
-		AllowedOrigins:        splitCSV(os.Getenv("ALLOWED_ORIGINS")),
-		RegistrationRateLimit: 10,
-		RegistrationWindow:    time.Hour,
-		LoginMaxAttempts:      5,
-		LoginWindow:           15 * time.Minute,
-		LoginLockout:          15 * time.Minute,
-		TrustProxyHeaders:     false,
-		WSAuthTimeout:         5 * time.Second,
-		MaxJSONBodyBytes:      1 << 20,
-		MessageRetention:      365 * 24 * time.Hour,
-		DeviceEventRetention:  30 * 24 * time.Hour,
-		SessionRetentionGrace: 30 * 24 * time.Hour,
+		Env:                    getEnv("APP_ENV", "development"),
+		HTTPAddr:               getEnv("HTTP_ADDR", ":8080"),
+		DatabaseURL:            firstEnv("DATABASE_URL", "DB_DSN"),
+		JWTSecret:              getEnv("JWT_SECRET", "dev-only-secret-change-me"),
+		AccessTTL:              15 * time.Minute,
+		SessionIdleTTL:         8 * time.Hour,
+		SessionAbsoluteTTL:     12 * time.Hour,
+		Argon2MemoryKIB:        64 * 1024,
+		Argon2Iterations:       3,
+		Argon2Parallelism:      2,
+		PasswordDenylist:       splitCSV(os.Getenv("PASSWORD_DENYLIST")),
+		CookieSecure:           strings.EqualFold(getEnv("APP_ENV", "development"), "production"),
+		AllowedOrigins:         splitCSV(os.Getenv("ALLOWED_ORIGINS")),
+		RegistrationRateLimit:  10,
+		RegistrationWindow:     time.Hour,
+		HTTPRateLimit:          300,
+		HTTPRateWindow:         time.Minute,
+		LoginMaxAttempts:       5,
+		LoginWindow:            15 * time.Minute,
+		LoginLockout:           15 * time.Minute,
+		TrustProxyHeaders:      false,
+		WSAuthTimeout:          5 * time.Second,
+		MaxJSONBodyBytes:       1 << 20,
+		MetricsAllowedCIDRs:    splitCSV(os.Getenv("METRICS_ALLOWED_CIDRS")),
+		AdminBootstrapUsername: strings.TrimSpace(os.Getenv("ADMIN_BOOTSTRAP_USERNAME")),
+		MessageRetention:       365 * 24 * time.Hour,
+		DeviceEventRetention:   30 * 24 * time.Hour,
+		SessionRetentionGrace:  30 * 24 * time.Hour,
 	}
 	if cfg.DatabaseURL == "" {
 		cfg.DatabaseURL = "postgres://amini:amini@localhost:5433/amini?sslmode=disable"
@@ -110,6 +120,12 @@ func Load() (Config, error) {
 	}
 	cfg.Argon2Parallelism = uint8(parallelism)
 	if cfg.RegistrationRateLimit, err = intEnv("REGISTRATION_RATE_LIMIT", cfg.RegistrationRateLimit); err != nil {
+		return Config{}, err
+	}
+	if cfg.HTTPRateLimit, err = intEnv("HTTP_RATE_LIMIT", cfg.HTTPRateLimit); err != nil {
+		return Config{}, err
+	}
+	if cfg.HTTPRateWindow, err = durationEnv("HTTP_RATE_WINDOW", cfg.HTTPRateWindow); err != nil {
 		return Config{}, err
 	}
 	if cfg.LoginMaxAttempts, err = intEnv("LOGIN_MAX_ATTEMPTS", cfg.LoginMaxAttempts); err != nil {
@@ -155,14 +171,37 @@ func Load() (Config, error) {
 	if cfg.Argon2Iterations == 0 {
 		return Config{}, errors.New("ARGON2_ITERATIONS must be positive")
 	}
-	if cfg.RegistrationRateLimit <= 0 || cfg.LoginMaxAttempts <= 0 || cfg.MaxJSONBodyBytes <= 0 {
+	if cfg.RegistrationRateLimit <= 0 || cfg.LoginMaxAttempts <= 0 || cfg.MaxJSONBodyBytes <= 0 || cfg.HTTPRateLimit <= 0 {
 		return Config{}, errors.New("rate limits and body limits must be positive")
 	}
-	if cfg.RegistrationWindow <= 0 || cfg.LoginWindow <= 0 || cfg.LoginLockout <= 0 || cfg.WSAuthTimeout <= 0 {
-		return Config{}, errors.New("rate-limit windows and WS_AUTH_TIMEOUT must be positive")
+	if len(cfg.MetricsAllowedCIDRs) == 0 {
+		cfg.MetricsAllowedCIDRs = []string{"127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "::1/128", "fc00::/7"}
+	}
+	if cfg.RegistrationWindow <= 0 || cfg.LoginWindow <= 0 || cfg.LoginLockout <= 0 || cfg.WSAuthTimeout <= 0 || cfg.HTTPRateWindow <= 0 || cfg.MessageRetention <= 0 || cfg.DeviceEventRetention <= 0 || cfg.SessionRetentionGrace <= 0 {
+		return Config{}, errors.New("rate-limit windows, retention durations and WS_AUTH_TIMEOUT must be positive")
+	}
+
+	if err := validateAllowedOrigins(cfg.AllowedOrigins, strings.EqualFold(cfg.Env, "production")); err != nil {
+		return Config{}, err
+	}
+
+	for _, cidr := range cfg.MetricsAllowedCIDRs {
+		_, network, err := net.ParseCIDR(cidr)
+		if err != nil {
+			return Config{}, fmt.Errorf("parse METRICS_ALLOWED_CIDRS entry %q: %w", cidr, err)
+		}
+		if strings.EqualFold(cfg.Env, "production") && network.IP.IsUnspecified() {
+			return Config{}, errors.New("METRICS_ALLOWED_CIDRS must not contain 0.0.0.0/0 or ::/0 in production")
+		}
 	}
 
 	if strings.EqualFold(cfg.Env, "production") {
+		if firstEnv("DATABASE_URL", "DB_DSN") == "" {
+			return Config{}, errors.New("DATABASE_URL must be explicitly set in production")
+		}
+		if len(cfg.AllowedOrigins) == 0 {
+			return Config{}, errors.New("ALLOWED_ORIGINS must be explicitly set in production")
+		}
 		if cfg.JWTSecret == "dev-only-secret-change-me" || cfg.JWTSecret == "change-me-to-a-long-random-string" {
 			return Config{}, errors.New("JWT_SECRET must be set to a unique secret in production")
 		}
@@ -266,4 +305,29 @@ func splitCSV(value string) []string {
 		}
 	}
 	return result
+}
+
+func validateAllowedOrigins(origins []string, production bool) error {
+	for _, value := range origins {
+		if value == "*" {
+			return errors.New("ALLOWED_ORIGINS must not contain wildcard *")
+		}
+		parsed, err := url.Parse(value)
+		if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+			return fmt.Errorf("ALLOWED_ORIGINS entry %q must be an absolute http(s) origin", value)
+		}
+		if parsed.Scheme != "http" && parsed.Scheme != "https" {
+			return fmt.Errorf("ALLOWED_ORIGINS entry %q must use http or https", value)
+		}
+		if parsed.User != nil || (parsed.Path != "" && parsed.Path != "/") || parsed.RawQuery != "" || parsed.Fragment != "" {
+			return fmt.Errorf("ALLOWED_ORIGINS entry %q must contain only scheme, host and optional port", value)
+		}
+		if production && parsed.Scheme != "https" {
+			hostname := parsed.Hostname()
+			if hostname != "localhost" && hostname != "127.0.0.1" && hostname != "::1" {
+				return fmt.Errorf("ALLOWED_ORIGINS entry %q must use https in production", value)
+			}
+		}
+	}
+	return nil
 }

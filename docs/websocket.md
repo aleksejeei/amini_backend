@@ -76,7 +76,7 @@ Read-up-to:
 
 ## Errors
 
-Ошибки после auth возвращаются как:
+Ошибки после auth возвращаются как sanitized events без SQL/internal details:
 
 ```json
 {"type": "error", "payload": {"code": "MESSAGE_REJECTED", "message": "..."}}

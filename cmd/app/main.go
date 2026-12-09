@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -20,11 +22,19 @@ import (
 	"amini/internal/domain"
 	"amini/internal/infrastructure/config"
 	"amini/internal/infrastructure/logging"
+	"amini/internal/infrastructure/metrics"
 	"amini/internal/infrastructure/postgres"
 )
 
 func main() {
 	logger := logging.New()
+	if len(os.Args) > 1 && os.Args[1] == "audit-event" {
+		if err := runAuditEventCLI(context.Background(), os.Args[2:], logger); err != nil {
+			logger.Error("audit event command failed", slog.Any("error", err))
+			os.Exit(1)
+		}
+		return
+	}
 	if err := run(context.Background(), logger); err != nil {
 		logger.Error("application failed", slog.Any("error", err))
 		os.Exit(1)
@@ -77,14 +87,29 @@ func run(ctx context.Context, logger *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("create auth service: %w", err)
 	}
+
+	if cfg.AdminBootstrapUsername != "" {
+		promoted, err := repository.PromoteBootstrapAdmin(ctx, cfg.AdminBootstrapUsername)
+		if err != nil {
+			return fmt.Errorf("bootstrap administrator: %w", err)
+		}
+		if promoted {
+			_ = auditService.Record(ctx, domain.AuditEventInput{EventType: "admin.bootstrap_promoted", ObjectType: "user", ObjectID: cfg.AdminBootstrapUsername, Result: application.AuditResultSuccess, Metadata: map[string]any{"source": "ADMIN_BOOTSTRAP_USERNAME"}})
+			logger.Warn("bootstrap administrator promoted; unset ADMIN_BOOTSTRAP_USERNAME after initial setup")
+		}
+	}
+
 	userService := application.NewUserService(repository)
-	realtimeHub := websocketadapter.NewHub()
+	metricsRegistry := metrics.New()
+	realtimeHub := websocketadapter.NewHub(metricsRegistry)
 	realtimePublisher := application.NewPersistentRealtimePublisher(repository, realtimeHub)
+	authService.SetRealtimePublisher(realtimePublisher)
 	deviceService := application.NewDeviceService(repository, repository, auditService, realtimePublisher)
 	chatService := application.NewChatService(repository, repository, auditService, repository, realtimePublisher)
 	messageService := application.NewMessageService(repository, repository, repository, realtimePublisher)
 	syncService := application.NewSyncService(repository)
-	privacyService := application.NewPrivacyService(repository, auditService)
+	privacyService := application.NewPrivacyService(repository, auditService, realtimePublisher)
+	adminService := application.NewAdminService(repository, repository, auditService, realtimePublisher)
 
 	originPolicy := origin.NewPolicy(cfg.Env, cfg.AllowedOrigins)
 	apiServer := httpapi.NewServer(
@@ -96,6 +121,7 @@ func run(ctx context.Context, logger *slog.Logger) error {
 		messageService,
 		syncService,
 		privacyService,
+		adminService,
 		auditService,
 		repository,
 		httpapi.ServerConfig{
@@ -103,7 +129,11 @@ func run(ctx context.Context, logger *slog.Logger) error {
 			TrustProxyHeaders:     cfg.TrustProxyHeaders,
 			RegistrationRateLimit: cfg.RegistrationRateLimit,
 			RegistrationWindow:    cfg.RegistrationWindow,
+			HTTPRateLimit:         cfg.HTTPRateLimit,
+			HTTPRateWindow:        cfg.HTTPRateWindow,
 			MaxJSONBodyBytes:      cfg.MaxJSONBodyBytes,
+			Metrics:               metricsRegistry,
+			MetricsAllowedCIDRs:   cfg.MetricsAllowedCIDRs,
 		},
 		logger,
 	)
@@ -140,6 +170,47 @@ func run(ctx context.Context, logger *slog.Logger) error {
 	if err := httpServer.Shutdown(shutdownCtx); err != nil {
 		return fmt.Errorf("graceful shutdown: %w", err)
 	}
+	return nil
+}
+
+func runAuditEventCLI(ctx context.Context, args []string, logger *slog.Logger) error {
+	flags := flag.NewFlagSet("audit-event", flag.ContinueOnError)
+	eventType := flags.String("type", "", "audit event type")
+	objectType := flags.String("object-type", "operations", "audit object type")
+	objectID := flags.String("object-id", "", "audit object id")
+	result := flags.String("result", application.AuditResultSuccess, "success or failure")
+	metadataJSON := flags.String("metadata-json", "{}", "small JSON object with non-secret metadata")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if *eventType == "" || len(*eventType) > 128 {
+		return errors.New("audit event type is required and must be at most 128 characters")
+	}
+	if *result != application.AuditResultSuccess && *result != application.AuditResultFailure {
+		return errors.New("audit result must be success or failure")
+	}
+	if len(*metadataJSON) > 4096 {
+		return errors.New("metadata-json is too large")
+	}
+	metadata := map[string]any{}
+	if err := json.Unmarshal([]byte(*metadataJSON), &metadata); err != nil {
+		return fmt.Errorf("metadata-json must be an object: %w", err)
+	}
+	cfg, err := config.Load()
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
+	}
+	pool, err := postgres.Connect(ctx, cfg.DatabaseURL)
+	if err != nil {
+		return fmt.Errorf("connect database: %w", err)
+	}
+	defer pool.Close()
+	repository := postgresstore.New(pool)
+	auditService := application.NewAuditService(repository)
+	if err := auditService.Record(ctx, domain.AuditEventInput{EventType: *eventType, ObjectType: *objectType, ObjectID: *objectID, Result: *result, Metadata: metadata}); err != nil {
+		return err
+	}
+	logger.Info("audit event recorded", slog.String("event_type", *eventType), slog.String("object_type", *objectType))
 	return nil
 }
 

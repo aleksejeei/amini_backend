@@ -3,11 +3,15 @@ package httpapi
 import (
 	"context"
 	"log/slog"
+	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"amini/internal/adapters/inbound/origin"
 	"amini/internal/application"
+	"amini/internal/domain"
+	"amini/internal/infrastructure/metrics"
 )
 
 type ReadinessChecker interface {
@@ -19,24 +23,31 @@ type ServerConfig struct {
 	TrustProxyHeaders     bool
 	RegistrationRateLimit int
 	RegistrationWindow    time.Duration
+	HTTPRateLimit         int
+	HTTPRateWindow        time.Duration
 	MaxJSONBodyBytes      int64
+	Metrics               *metrics.Metrics
+	MetricsAllowedCIDRs   []string
 }
 
 type Server struct {
-	origins             origin.Policy
-	auth                *application.AuthService
-	users               *application.UserService
-	devices             *application.DeviceService
-	chats               *application.ChatService
-	messages            *application.MessageService
-	sync                *application.SyncService
-	privacy             *application.PrivacyService
-	audit               *application.AuditService
-	readiness           ReadinessChecker
-	config              ServerConfig
-	registrationLimiter *slidingWindowLimiter
-	logger              *slog.Logger
-	mux                 *http.ServeMux
+	origins              origin.Policy
+	auth                 *application.AuthService
+	users                *application.UserService
+	devices              *application.DeviceService
+	chats                *application.ChatService
+	messages             *application.MessageService
+	sync                 *application.SyncService
+	privacy              *application.PrivacyService
+	admin                *application.AdminService
+	audit                *application.AuditService
+	readiness            ReadinessChecker
+	config               ServerConfig
+	registrationLimiter  *slidingWindowLimiter
+	httpLimiter          *slidingWindowLimiter
+	securityAuditLimiter *slidingWindowLimiter
+	logger               *slog.Logger
+	mux                  *http.ServeMux
 }
 
 func NewServer(
@@ -48,29 +59,37 @@ func NewServer(
 	messages *application.MessageService,
 	sync *application.SyncService,
 	privacy *application.PrivacyService,
+	admin *application.AdminService,
 	audit *application.AuditService,
 	readiness ReadinessChecker,
 	config ServerConfig,
 	logger *slog.Logger,
 ) *Server {
 	s := &Server{
-		origins:             origins,
-		auth:                auth,
-		users:               users,
-		devices:             devices,
-		audit:               audit,
-		readiness:           readiness,
-		config:              config,
-		registrationLimiter: newSlidingWindowLimiter(),
-		logger:              logger,
-		mux:                 http.NewServeMux(),
+		origins:              origins,
+		auth:                 auth,
+		users:                users,
+		devices:              devices,
+		chats:                chats,
+		messages:             messages,
+		sync:                 sync,
+		privacy:              privacy,
+		admin:                admin,
+		audit:                audit,
+		readiness:            readiness,
+		config:               config,
+		registrationLimiter:  newSlidingWindowLimiter(),
+		httpLimiter:          newSlidingWindowLimiter(),
+		securityAuditLimiter: newSlidingWindowLimiter(),
+		logger:               logger,
+		mux:                  http.NewServeMux(),
 	}
 	s.registerRoutes()
 	return s
 }
 
 func (s *Server) Handler() http.Handler {
-	return s.requestIDMiddleware(s.securityHeadersMiddleware(s.recoverMiddleware(s.corsMiddleware(s.mux))))
+	return s.requestIDMiddleware(s.metricsMiddleware(s.securityHeadersMiddleware(s.recoverMiddleware(s.corsMiddleware(s.rateLimitMiddleware(s.mux))))))
 }
 
 func (s *Server) MountWebSocket(handler http.Handler) {
@@ -80,6 +99,7 @@ func (s *Server) MountWebSocket(handler http.Handler) {
 func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 	s.mux.HandleFunc("GET /readyz", s.handleReadyz)
+	s.mux.HandleFunc("GET /metrics", s.handleMetrics)
 
 	s.mux.HandleFunc("POST /register", s.handleRegister)
 	s.mux.HandleFunc("POST /login", s.handleLogin)
@@ -106,6 +126,13 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /sync", s.withAuth(s.handleSync))
 	s.mux.HandleFunc("GET /me/export", s.withAuth(s.handleExportMe))
 	s.mux.HandleFunc("DELETE /me", s.withAuth(s.handleDeleteMe))
+	s.mux.HandleFunc("GET /admin/users", s.withAuth(s.handleAdminUsers))
+	s.mux.HandleFunc("POST /admin/users/{userID}/block", s.withAuth(s.handleAdminUserStatus(domain.UserStatusBlocked)))
+	s.mux.HandleFunc("POST /admin/users/{userID}/unblock", s.withAuth(s.handleAdminUserStatus(domain.UserStatusActive)))
+	s.mux.HandleFunc("POST /admin/users/{userID}/delete", s.withAuth(s.handleAdminUserStatus(domain.UserStatusDeleted)))
+	s.mux.HandleFunc("GET /audit", s.withAuth(s.handleAdminAudit))
+	s.mux.HandleFunc("GET /audit/verify", s.withAuth(s.handleAdminAuditVerify))
+	s.mux.HandleFunc("GET /admin/metrics", s.withAuth(s.handleAdminMetrics))
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
@@ -115,12 +142,49 @@ func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 	defer cancel()
-	if err := s.readiness.Ping(ctx); err != nil {
+	err := s.readiness.Ping(ctx)
+	if s.config.Metrics != nil {
+		s.config.Metrics.SetDatabaseAvailable(err == nil)
+	}
+	if err != nil {
 		s.logger.Warn("readiness check failed", "error", err, "request_id", requestIDFromContext(r.Context()))
 		writeError(w, r, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "service is not ready")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
+}
+
+func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	if s.config.Metrics == nil || !metricsIPAllowed(clientIP(r, s.config.TrustProxyHeaders), s.config.MetricsAllowedCIDRs) {
+		writeError(w, r, http.StatusForbidden, "ACCESS_DENIED", "metrics are available only from internal networks")
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	s.config.Metrics.WritePrometheus(w)
+}
+
+func metricsIPAllowed(rawIP string, allowedCIDRs []string) bool {
+	ip := parseIP(rawIP)
+	if ip == nil {
+		return false
+	}
+	for _, cidr := range allowedCIDRs {
+		_, network, err := net.ParseCIDR(cidr)
+		if err == nil && network.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseIP(value string) net.IP {
+	if parsed := net.ParseIP(strings.TrimSpace(value)); parsed != nil {
+		return parsed
+	}
+	if host, _, err := net.SplitHostPort(value); err == nil {
+		return net.ParseIP(host)
+	}
+	return nil
 }
 
 func (s *Server) corsMiddleware(next http.Handler) http.Handler {

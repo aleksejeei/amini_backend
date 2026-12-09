@@ -19,19 +19,8 @@ type ChatService struct {
 	chatsDevices domain.DeviceRepository
 }
 
-func NewChatService(chats domain.ChatRepository, users domain.UserRepository, audit *AuditService, devices ...any) *ChatService {
-	s := &ChatService{chats: chats, users: users, audit: audit}
-	if len(devices) > 0 {
-		if repo, ok := devices[0].(domain.DeviceRepository); ok {
-			s.chatsDevices = repo
-		}
-		if len(devices) > 1 {
-			if pub, ok := devices[1].(domain.RealtimePublisher); ok {
-				s.publisher = pub
-			}
-		}
-	}
-	return s
+func NewChatService(chats domain.ChatRepository, users domain.UserRepository, audit *AuditService, devices domain.DeviceRepository, publisher domain.RealtimePublisher) *ChatService {
+	return &ChatService{chats: chats, users: users, audit: audit, chatsDevices: devices, publisher: publisher}
 }
 
 func (s *ChatService) CreateDirectChat(ctx context.Context, creatorUserID, targetUserID string, securityContext domain.SecurityContext) (domain.ChatWithMembers, error) {
@@ -78,6 +67,26 @@ func (s *ChatService) CreateDirectChat(ctx context.Context, creatorUserID, targe
 		SourceIP: securityContext.IP, UserAgent: securityContext.UserAgent, RequestID: securityContext.RequestID,
 	})
 	return chat, nil
+}
+
+func (s *ChatService) GetDirectChat(ctx context.Context, userID, targetUserID string) (domain.ChatWithMembers, error) {
+	if err := validateUUID(targetUserID, "to"); err != nil {
+		return domain.ChatWithMembers{}, err
+	}
+	first, second := userID, targetUserID
+	if second < first {
+		first, second = second, first
+	}
+	chat, err := s.chats.GetDirectChatByKey(ctx, domain.DirectChatKey(first, second))
+	if err != nil {
+		return domain.ChatWithMembers{}, err
+	}
+	for _, member := range chat.Members {
+		if member.UserID == userID {
+			return chat, nil
+		}
+	}
+	return domain.ChatWithMembers{}, domain.ErrNotChatMember
 }
 
 func (s *ChatService) ListChats(ctx context.Context, userID string) ([]domain.Chat, error) {
@@ -127,12 +136,15 @@ func (s *ChatService) CreateGroupChat(ctx context.Context, creatorUserID string,
 	}
 	chat, err := s.chats.CreateGroupChat(ctx, domain.CreateGroupChatInput{ID: uuid.NewString(), Title: title, CreatedBy: creatorUserID, MemberIDs: members, CreatedAt: time.Now().UTC()})
 	if err == nil {
-		s.publishGroupEvent(ctx, chat, "group_updated", map[string]any{"chat_id": chat.Chat.ID, "action": "created"})
+		actorUserID, _ := auditActor(creatorUserID, "")
+		_ = s.audit.Record(ctx, domain.AuditEventInput{ActorUserID: actorUserID, EventType: "chat.group_created", ObjectType: "chat", ObjectID: chat.Chat.ID, Result: AuditResultSuccess, SourceIP: input.Security.IP, UserAgent: input.Security.UserAgent, RequestID: input.Security.RequestID})
+		s.publishGroupEvent(ctx, chat.Members, "group_updated", map[string]any{"chat_id": chat.Chat.ID, "action": "created"})
 	}
 	return chat, err
 }
 
-func (s *ChatService) ChangeMembership(ctx context.Context, actorID, chatID, targetUserID, action string, role domain.ChatMemberRole) error {
+func (s *ChatService) ChangeMembership(ctx context.Context, actor domain.AuthContext, chatID, targetUserID, action string, role domain.ChatMemberRole, securityContext domain.SecurityContext) error {
+	actorID := actor.User.ID
 	chat, err := s.chats.GetChatForUser(ctx, chatID, actorID)
 	if err != nil {
 		return err
@@ -182,17 +194,26 @@ func (s *ChatService) ChangeMembership(ctx context.Context, actorID, chatID, tar
 	default:
 		return domain.NewValidationError("action", "is unsupported")
 	}
-	if err == nil {
-		s.publishGroupEvent(ctx, chat, "group_updated", map[string]any{"chat_id": chatID, "action": action, "user_id": targetUserID, "role": role})
+	if err != nil {
+		return err
 	}
-	return err
+	updatedMembers, membersErr := s.chats.ListActiveMembers(ctx, chatID)
+	if membersErr == nil {
+		if action == "remove" {
+			updatedMembers = append(updatedMembers, domain.ChatMember{ChatID: chatID, UserID: targetUserID})
+		}
+		s.publishGroupEvent(ctx, updatedMembers, "group_updated", map[string]any{"chat_id": chatID, "action": action, "user_id": targetUserID, "role": role})
+	}
+	actorUserID, actorDeviceID := auditActor(actor.User.ID, actor.Device.ID)
+	_ = s.audit.Record(ctx, domain.AuditEventInput{ActorUserID: actorUserID, ActorDeviceID: actorDeviceID, EventType: "chat.membership_changed", ObjectType: "chat", ObjectID: chatID, Result: AuditResultSuccess, SourceIP: securityContext.IP, UserAgent: securityContext.UserAgent, RequestID: securityContext.RequestID, Metadata: map[string]any{"action": action, "target_user_id": targetUserID, "role": role}})
+	return nil
 }
 
-func (s *ChatService) publishGroupEvent(ctx context.Context, chat domain.ChatWithMembers, eventType string, payload map[string]any) {
+func (s *ChatService) publishGroupEvent(ctx context.Context, members []domain.ChatMember, eventType string, payload map[string]any) {
 	if s.publisher == nil {
 		return
 	}
-	for _, member := range chat.Members {
+	for _, member := range members {
 		devices, err := s.chatsDevices.ListActiveDevicesByUser(ctx, member.UserID)
 		if err == nil {
 			for _, device := range devices {

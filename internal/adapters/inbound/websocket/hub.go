@@ -28,6 +28,11 @@ type websocketConn interface {
 	Close() error
 }
 
+type connectionMetrics interface {
+	WebSocketConnected()
+	WebSocketDisconnected()
+}
+
 type Hub struct {
 	mu            sync.RWMutex
 	clients       map[*client]struct{}
@@ -35,16 +40,24 @@ type Hub struct {
 	userCounts    map[string]int
 	offlineTimers map[string]*time.Timer
 	offlineDelay  time.Duration
+	metrics       connectionMetrics
 }
 
-func NewHub() *Hub {
-	return &Hub{
+func NewHub(metrics ...connectionMetrics) *Hub {
+	h := &Hub{
 		clients: make(map[*client]struct{}), byDevice: make(map[string]map[*client]struct{}),
 		userCounts: make(map[string]int), offlineTimers: make(map[string]*time.Timer), offlineDelay: 10 * time.Second,
 	}
+	if len(metrics) > 0 {
+		h.metrics = metrics[0]
+	}
+	return h
 }
 
 func (h *Hub) register(c *client) {
+	if h.metrics != nil {
+		h.metrics.WebSocketConnected()
+	}
 	h.mu.Lock()
 	h.clients[c] = struct{}{}
 	if h.byDevice[c.deviceID] == nil {
@@ -68,6 +81,9 @@ func (h *Hub) unregister(c *client) {
 	if _, ok := h.clients[c]; !ok {
 		h.mu.Unlock()
 		return
+	}
+	if h.metrics != nil {
+		h.metrics.WebSocketDisconnected()
 	}
 	delete(h.clients, c)
 	if clients := h.byDevice[c.deviceID]; clients != nil {
@@ -118,6 +134,22 @@ func (h *Hub) DisconnectDevice(deviceID string, reason string) {
 	h.mu.RUnlock()
 	for _, c := range clients {
 		_ = c.conn.WriteControl(gorillaws.CloseMessage, gorillaws.FormatCloseMessage(closeForbidden, reason), time.Now().Add(time.Second))
+		_ = c.conn.Close()
+	}
+}
+
+func (h *Hub) DisconnectUser(userID string, reason string) {
+	h.mu.RLock()
+	clients := make([]*client, 0)
+	for c := range h.clients {
+		if c.userID == userID {
+			clients = append(clients, c)
+		}
+	}
+	h.mu.RUnlock()
+	payload := gorillaws.FormatCloseMessage(closeForbidden, reason)
+	for _, c := range clients {
+		_ = c.conn.WriteControl(gorillaws.CloseMessage, payload, time.Now().Add(time.Second))
 		_ = c.conn.Close()
 	}
 }

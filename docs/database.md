@@ -76,9 +76,9 @@ Trigger'ы запрещают UPDATE и DELETE. Запись сериализу�
 
 В audit log запрещено записывать пароли, password hashes, access/refresh tokens, private keys, plaintext и ciphertext сообщений.
 
-## Messaging tables для следующих этапов
+## Messaging tables
 
-Схема уже создана в чистом виде, но соответствующие endpoint'ы будут реализованы на этапах 2–3.
+Таблицы используются реализованным encrypted messaging/sync backend.
 
 ### `chats`
 
@@ -140,7 +140,7 @@ Workflow удаления пользователя:
 - `status = pending|completed`;
 - `completed_at`.
 
-Детальная purge/retention логика реализуется на этапе 3–4.
+Purge device keys/key envelopes выполняется retention worker после `purge_after`. Audit log намеренно не входит в automatic deletion, чтобы сохранить append-only гарантии MVP.
 
 ## Migration guard
 

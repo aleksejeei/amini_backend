@@ -34,6 +34,7 @@ type AuthService struct {
 	tokens        domain.AccessTokenProvider
 	audit         *AuditService
 	config        AuthServiceConfig
+	publisher     domain.RealtimePublisher
 	dummyHash     string
 }
 
@@ -82,6 +83,10 @@ type AuthResult struct {
 	Session      domain.AuthSession
 	AccessToken  domain.AuthToken
 	RefreshToken string
+}
+
+func (s *AuthService) SetRealtimePublisher(publisher domain.RealtimePublisher) {
+	s.publisher = publisher
 }
 
 func NewAuthService(
@@ -251,6 +256,9 @@ func (s *AuthService) Refresh(ctx context.Context, input RefreshInput) (AuthResu
 	if err != nil {
 		var reuseErr *domain.RefreshTokenReuseError
 		if errors.As(err, &reuseErr) {
+			if s.publisher != nil {
+				s.publisher.DisconnectUser(reuseErr.UserID, "refresh token reused")
+			}
 			s.recordAuthAudit(ctx, input.Security, reuseErr.UserID, reuseErr.DeviceID, "security.refresh_token_reused", "session", reuseErr.SessionID, AuditResultFailure, nil)
 		}
 		return AuthResult{}, err
@@ -285,6 +293,9 @@ func (s *AuthService) Logout(ctx context.Context, authContext domain.AuthContext
 	if err := s.sessions.RevokeSession(ctx, authContext.Session.ID, "logout", now); err != nil {
 		return err
 	}
+	if s.publisher != nil {
+		s.publisher.DisconnectDevice(authContext.Device.ID, "logout")
+	}
 	s.recordAuthAudit(ctx, securityContext, authContext.User.ID, authContext.Device.ID, "auth.logout", "session", authContext.Session.ID, AuditResultSuccess, nil)
 	return nil
 }
@@ -309,6 +320,9 @@ func (s *AuthService) ChangePassword(ctx context.Context, input ChangePasswordIn
 	now := time.Now().UTC()
 	if err := s.users.UpdatePasswordAndRevokeSessions(ctx, input.UserID, passwordHash, "password_change", now); err != nil {
 		return err
+	}
+	if s.publisher != nil {
+		s.publisher.DisconnectUser(input.UserID, "password changed")
 	}
 	s.recordAuthAudit(ctx, input.Security, input.UserID, "", "auth.password_change", "user", input.UserID, AuditResultSuccess, nil)
 	return nil

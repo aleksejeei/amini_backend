@@ -6,6 +6,7 @@ import (
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"strings"
 	"sync"
@@ -661,6 +662,45 @@ func TestRefreshTokenValueIsOpaqueAndHashedInRepository(t *testing.T) {
 		}
 		if len(hash) != 64 {
 			t.Fatalf("expected sha256 hex token hash, got %q", hash)
+		}
+	}
+}
+
+func TestAuthAuditEventsDoNotContainSecrets(t *testing.T) {
+	service, store := newTestAuthService(t)
+	password := "N0thEncountered!"
+	registerTestUser(t, service, "auditus", password)
+	login := loginTestUser(t, service, "auditus", password, testDevicePublicKey(t))
+	refreshed, err := service.Refresh(context.Background(), RefreshInput{RefreshToken: login.RefreshToken, Security: testSecurityContext()})
+	if err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	if err := service.ChangePassword(context.Background(), ChangePasswordInput{UserID: refreshed.User.ID, Username: refreshed.User.Username, CurrentPassword: password, NewPassword: "N0thEncountered2!", Security: testSecurityContext()}); err != nil {
+		t.Fatalf("change password: %v", err)
+	}
+
+	store.mu.Lock()
+	events := append([]domain.AuditEventInput(nil), store.auditEvents...)
+	store.mu.Unlock()
+	if len(events) == 0 {
+		t.Fatal("expected audit events")
+	}
+	for _, event := range events {
+		serialized, err := json.Marshal(event)
+		if err != nil {
+			t.Fatalf("marshal audit event: %v", err)
+		}
+		text := string(serialized)
+		for _, secret := range []string{password, "N0thEncountered2!", login.RefreshToken, refreshed.RefreshToken, login.AccessToken.Token, refreshed.AccessToken.Token} {
+			if secret != "" && strings.Contains(text, secret) {
+				t.Fatalf("audit event %s contains secret material", event.EventType)
+			}
+		}
+		lower := strings.ToLower(text)
+		for _, forbiddenKey := range []string{"password_hash", "private_key", "ciphertext"} {
+			if strings.Contains(lower, forbiddenKey) {
+				t.Fatalf("audit event %s contains forbidden field fragment %s", event.EventType, forbiddenKey)
+			}
 		}
 	}
 }

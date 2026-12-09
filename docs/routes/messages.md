@@ -1,6 +1,6 @@
 # Message routes
 
-Message API реализован только для end-to-end encrypted direct messages. Plaintext не принимается.
+Message API реализован для end-to-end encrypted direct и group messages. Plaintext не принимается.
 
 ## `POST /chats/{chat_id}/messages`
 
@@ -47,6 +47,8 @@ Response `202 Accepted`:
 
 ## `GET /history?chat_id=<uuid>&limit=50&cursor=...`
 
+Вместо `chat_id` можно передать `to=<user_id>` для существующего direct chat; GET не создаёт новый чат.
+
 Возвращает историю чата в хронологическом порядке. Поддерживаются metadata filters:
 
 - `sender_id`;
@@ -79,7 +81,7 @@ Response `202 Accepted`:
 }
 ```
 
-## Sync, unread и privacy этапа 3
+## Sync, unread и privacy
 
 `GET /sync?since_seq=N&limit=200` возвращает durable per-device events в порядке `sync_seq`. В поток записываются message/message_sync/status/group/device/unread/notification events.
 
@@ -88,4 +90,4 @@ Response `202 Accepted`:
 - `unread_update` с агрегированным `unread_count`;
 - neutral `notification` только с metadata (`chat_id`, `message_id`, `sender_id`, `priority`) и без plaintext/ciphertext/keys.
 
-`GET /me/export` возвращает machine-readable JSON пользователя, устройств, чатов и отправленных encrypted messages. `DELETE /me` немедленно обезличивает/блокирует пользователя, отзывает devices/sessions и создаёт deletion request с purge через 30 дней.
+`GET /me/export` возвращает machine-readable JSON пользователя, устройств, чатов и отправленных encrypted messages; операция журналируется. `DELETE /me` немедленно обезличивает/блокирует пользователя, очищает password hash, отзывает devices/sessions, очищает refresh-cookie и создаёт deletion request с purge через 30 дней.

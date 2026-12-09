@@ -54,6 +54,9 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	securityContext := securityContext(r, s.config.TrustProxyHeaders)
 	allowed, retryAfter := s.registrationLimiter.allow("register:"+securityContext.IP, s.config.RegistrationRateLimit, s.config.RegistrationWindow, time.Now().UTC())
 	if !allowed {
+		if s.config.Metrics != nil {
+			s.config.Metrics.RateLimited()
+		}
 		_ = s.audit.Record(r.Context(), domain.AuditEventInput{
 			EventType:  "security.registration_rate_limited",
 			ObjectType: "ip",
@@ -196,10 +199,16 @@ func (s *Server) writeAuthFlowError(w http.ResponseWriter, r *http.Request, err 
 	switch {
 	case writeValidationError(w, r, err):
 	case errors.As(err, &rateLimited):
+		if s.config.Metrics != nil {
+			s.config.Metrics.RateLimited()
+		}
 		seconds := retryAfterSeconds(rateLimited.RetryAfter)
 		w.Header().Set("Retry-After", strconv.Itoa(seconds))
 		writeError(w, r, http.StatusTooManyRequests, "RATE_LIMITED", "too many authentication attempts")
 	case errors.Is(err, domain.ErrInvalidCredentials):
+		if s.config.Metrics != nil {
+			s.config.Metrics.AuthFailure()
+		}
 		writeError(w, r, http.StatusUnauthorized, "AUTH_INVALID_CREDENTIALS", "username or password is incorrect")
 	case errors.Is(err, domain.ErrUserInactive):
 		writeError(w, r, http.StatusForbidden, "ACCESS_DENIED", "user is not active")

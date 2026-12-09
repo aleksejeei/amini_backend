@@ -75,3 +75,47 @@ func TestExactKeyDevicesRequiresExactActiveSet(t *testing.T) {
 		t.Fatal("duplicate device must not match")
 	}
 }
+
+func TestBuildMessageDeviceEventsUsesDeviceSpecificPayloads(t *testing.T) {
+	sender := uuid.NewString()
+	recipient := uuid.NewString()
+	senderDevice := uuid.NewString()
+	otherSenderDevice := uuid.NewString()
+	recipientDevice := uuid.NewString()
+	stored := domain.StoredMessage{
+		Message: domain.Message{
+			ID: uuid.NewString(), ChatID: uuid.NewString(), SenderID: sender, SenderDeviceID: senderDevice,
+			ClientMsgID: uuid.NewString(), ChatSeq: 7, Type: "text", Ciphertext: "ciphertext", IV: "iv",
+		},
+		Keys: []domain.MessageKey{
+			{MessageID: "m", UserID: sender, DeviceID: senderDevice, WrappedKey: "sender-key", Algorithm: "RSA-OAEP-SHA-256"},
+			{MessageID: "m", UserID: sender, DeviceID: otherSenderDevice, WrappedKey: "other-sender-key", Algorithm: "RSA-OAEP-SHA-256"},
+			{MessageID: "m", UserID: recipient, DeviceID: recipientDevice, WrappedKey: "recipient-key", Algorithm: "RSA-OAEP-SHA-256"},
+		},
+	}
+	events := buildMessageDeviceEvents(stored, sender, senderDevice)
+	byType := make(map[string]domain.NewDeviceEventRecord)
+	notificationCount := 0
+	for _, event := range events {
+		if event.DeviceID == senderDevice {
+			t.Fatal("sending device must not receive a redundant sync event")
+		}
+		if event.EventType == "notification" {
+			notificationCount++
+			continue
+		}
+		byType[event.EventType] = event
+	}
+	if notificationCount != 1 {
+		t.Fatalf("expected one neutral notification, got %d", notificationCount)
+	}
+	if byType["message_sync"].DeviceID != otherSenderDevice {
+		t.Fatalf("expected message_sync for other sender device, got %#v", events)
+	}
+	if byType["message"].DeviceID != recipientDevice {
+		t.Fatalf("expected message for recipient device, got %#v", events)
+	}
+	if strings.Contains(string(byType["message"].Payload), "other-sender-key") || !strings.Contains(string(byType["message"].Payload), "recipient-key") {
+		t.Fatalf("recipient payload must contain only recipient wrapped key: %s", byType["message"].Payload)
+	}
+}

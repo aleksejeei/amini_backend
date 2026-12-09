@@ -1,14 +1,17 @@
 package httpapi
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"amini/internal/application"
 	"amini/internal/domain"
 
 	"github.com/google/uuid"
@@ -59,6 +62,81 @@ func requestIDFromContext(ctx context.Context) string {
 	return requestID
 }
 
+type statusResponseWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusResponseWriter) WriteHeader(status int) {
+	w.status = status
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *statusResponseWriter) Write(data []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	return w.ResponseWriter.Write(data)
+}
+
+func (w *statusResponseWriter) Flush() {
+	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+func (w *statusResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	hijacker, ok := w.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, errors.New("response writer does not support hijacking")
+	}
+	return hijacker.Hijack()
+}
+
+func (s *Server) metricsMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.config.Metrics == nil {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if r.URL.Path == "/ws" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		started := time.Now()
+		recorder := &statusResponseWriter{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(recorder, r)
+		status := recorder.status
+		if status == 0 {
+			status = http.StatusOK
+		}
+		s.config.Metrics.ObserveHTTP(r.Method, status, time.Since(started))
+	})
+}
+
+func (s *Server) rateLimitMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.config.HTTPRateLimit <= 0 {
+			next.ServeHTTP(w, r)
+			return
+		}
+		window := s.config.HTTPRateWindow
+		if window <= 0 {
+			window = time.Minute
+		}
+		allowed, retryAfter := s.httpLimiter.allow("http:"+clientIP(r, s.config.TrustProxyHeaders), s.config.HTTPRateLimit, window, time.Now().UTC())
+		if !allowed {
+			if s.config.Metrics != nil {
+				s.config.Metrics.RateLimited()
+			}
+			w.Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds(retryAfter)))
+			writeError(w, r, http.StatusTooManyRequests, "RATE_LIMITED", "too many requests")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func (s *Server) securityHeadersMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -94,10 +172,13 @@ func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
 		if err != nil {
 			switch {
 			case errors.Is(err, domain.ErrTokenExpired):
+				s.recordSecurityTokenEvent(r, "security.token_expired", "TOKEN_EXPIRED")
 				writeError(w, r, http.StatusUnauthorized, "TOKEN_EXPIRED", "access token or session is expired")
 			case errors.Is(err, domain.ErrUserInactive):
+				s.recordSecurityTokenEvent(r, "security.user_inactive_access", "ACCESS_DENIED")
 				writeError(w, r, http.StatusForbidden, "ACCESS_DENIED", "user is not active")
 			case errors.Is(err, domain.ErrInvalidToken):
+				s.recordSecurityTokenEvent(r, "security.token_invalid", "TOKEN_INVALID")
 				writeError(w, r, http.StatusUnauthorized, "TOKEN_INVALID", "access token is invalid")
 			default:
 				writeInternalError(w, r, s.logger, "authenticate access token", err)
@@ -108,6 +189,21 @@ func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
 		ctx := context.WithValue(r.Context(), authContextKey{}, authContext)
 		next(w, r.WithContext(ctx))
 	}
+}
+
+func (s *Server) recordSecurityTokenEvent(r *http.Request, eventType, code string) {
+	securityContext := securityContext(r, s.config.TrustProxyHeaders)
+	allowed, _ := s.securityAuditLimiter.allow("security-audit:"+securityContext.IP+":"+code, 5, time.Minute, time.Now().UTC())
+	if !allowed {
+		return
+	}
+	go func() {
+		_ = s.audit.Record(context.Background(), domain.AuditEventInput{
+			EventType: eventType, ObjectType: "security", Result: application.AuditResultFailure,
+			SourceIP: securityContext.IP, UserAgent: securityContext.UserAgent, RequestID: securityContext.RequestID,
+			Metadata: map[string]any{"error_code": code},
+		})
+	}()
 }
 
 func currentAuth(r *http.Request) domain.AuthContext {
@@ -159,6 +255,13 @@ func (l *slidingWindowLimiter) allow(key string, limit int, window time.Duration
 	defer l.mu.Unlock()
 
 	cutoff := now.Add(-window)
+	if len(l.events) > 10000 {
+		for existingKey, existingEvents := range l.events {
+			if len(existingEvents) == 0 || !existingEvents[len(existingEvents)-1].After(cutoff) {
+				delete(l.events, existingKey)
+			}
+		}
+	}
 	events := l.events[key]
 	kept := events[:0]
 	for _, eventAt := range events {
@@ -166,15 +269,18 @@ func (l *slidingWindowLimiter) allow(key string, limit int, window time.Duration
 			kept = append(kept, eventAt)
 		}
 	}
+	if len(kept) == 0 {
+		delete(l.events, key)
+	} else {
+		l.events[key] = kept
+	}
 	if len(kept) >= limit {
 		retryAfter := kept[0].Add(window).Sub(now)
 		if retryAfter < time.Second {
 			retryAfter = time.Second
 		}
-		l.events[key] = kept
 		return false, retryAfter
 	}
-	kept = append(kept, now)
-	l.events[key] = kept
+	l.events[key] = append(kept, now)
 	return true, 0
 }
