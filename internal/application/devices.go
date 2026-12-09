@@ -9,9 +9,10 @@ import (
 )
 
 type DeviceService struct {
-	devices domain.DeviceRepository
-	users   domain.UserRepository
-	audit   *AuditService
+	devices   domain.DeviceRepository
+	users     domain.UserRepository
+	audit     *AuditService
+	publisher domain.RealtimePublisher
 }
 
 type RotateDeviceKeyInput struct {
@@ -23,8 +24,12 @@ type RotateDeviceKeyInput struct {
 	Security     domain.SecurityContext
 }
 
-func NewDeviceService(devices domain.DeviceRepository, users domain.UserRepository, audit *AuditService) *DeviceService {
-	return &DeviceService{devices: devices, users: users, audit: audit}
+func NewDeviceService(devices domain.DeviceRepository, users domain.UserRepository, audit *AuditService, publisher ...domain.RealtimePublisher) *DeviceService {
+	service := &DeviceService{devices: devices, users: users, audit: audit}
+	if len(publisher) > 0 {
+		service.publisher = publisher[0]
+	}
+	return service
 }
 
 func (s *DeviceService) ListDevices(ctx context.Context, userID string) ([]domain.Device, error) {
@@ -78,6 +83,7 @@ func (s *DeviceService) RotateCurrentDeviceKey(ctx context.Context, input Rotate
 		return domain.Device{}, err
 	}
 	s.recordDeviceAudit(ctx, input.Security, input.UserID, input.DeviceID, "device.key_rotated", device.ID, AuditResultSuccess, nil)
+	s.publishDeviceEvent(ctx, input.UserID, "key_changed", map[string]any{"device_id": device.ID, "fingerprint": device.KeyFingerprint, "algorithm": device.KeyAlgorithm})
 	return device, nil
 }
 
@@ -90,7 +96,24 @@ func (s *DeviceService) RevokeDevice(ctx context.Context, userID, deviceID strin
 		return err
 	}
 	s.recordDeviceAudit(ctx, securityContext, userID, deviceID, "device.revoked", deviceID, AuditResultSuccess, nil)
+	s.publishDeviceEvent(ctx, userID, "device_revoked", map[string]any{"device_id": deviceID})
+	if s.publisher != nil {
+		s.publisher.DisconnectDevice(deviceID, "device revoked")
+	}
 	return nil
+}
+
+func (s *DeviceService) publishDeviceEvent(ctx context.Context, userID, eventType string, payload map[string]any) {
+	if s.publisher == nil {
+		return
+	}
+	devices, err := s.devices.ListActiveDevicesByUser(ctx, userID)
+	if err != nil {
+		return
+	}
+	for _, device := range devices {
+		s.publisher.PublishToDevice(device.ID, domain.RealtimeEvent{Type: eventType, Payload: payload})
+	}
 }
 
 func (s *DeviceService) recordDeviceAudit(ctx context.Context, securityContext domain.SecurityContext, userID, actorDeviceID, eventType, objectID, result string, metadata map[string]any) {

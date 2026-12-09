@@ -16,6 +16,8 @@ var (
 	_ domain.SessionRepository      = (*Store)(nil)
 	_ domain.LoginAttemptRepository = (*Store)(nil)
 	_ domain.AuditRepository        = (*Store)(nil)
+	_ domain.ChatRepository         = (*Store)(nil)
+	_ domain.MessageRepository      = (*Store)(nil)
 )
 
 type Store struct {

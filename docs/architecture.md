@@ -13,7 +13,7 @@ internal/
 │   ├── inbound/
 │   │   ├── httpapi/            — REST API, middleware, error contract
 │   │   ├── origin/             — Origin allowlist policy
-│   │   └── websocket/          — зарезервировано для этапа 2
+│   │   └── websocket/          — WebSocket auth, realtime delivery, presence
 │   └── outbound/
 │       ├── postgresstore/      — PostgreSQL-репозитории и транзакции
 │       └── security/           — Argon2id и JWT adapters
@@ -22,7 +22,7 @@ internal/
 
 ## Текущий этап реализации
 
-Реализован этап 1: identity/session/device foundation. API чатов, сообщений и WebSocket временно не регистрируется. Это осознанное решение: старый plaintext/legacy прототип не сохраняется, а encrypted messaging будет реализован на чистом контракте этапа 2.
+Реализованы этапы 1–2: identity/session/device foundation и encrypted direct messaging. Реализация включает direct chats, ciphertext-only message pipeline, exact-match per-device key envelopes, идемпотентность, history cursor pagination, WebSocket auth inside connection, realtime delivery, acknowledgements, read-up-to и presence. Group chats, durable sync stream, notifications, export/delete и retention остаются следующим этапом.
 
 ## Authentication flow
 
@@ -66,7 +66,7 @@ internal/
 - минимум 2048 бит;
 - SHA-256 fingerprint DER-представления SPKI.
 
-На этапе 1 backend только регистрирует, заменяет и отзывает ключи. Использование ключей для encrypted envelopes появится на этапе 2.
+Backend регистрирует, заменяет и отзывает ключи. Перед сохранением сообщения проверяется exact match набора wrapped keys активным устройствам всех участников; revoked device не получает новые envelopes.
 
 ## Audit log
 
@@ -93,4 +93,4 @@ Audit log является append-only:
 
 Текущая identity foundation не хранит in-memory состояние сессий: access validation проверяет session в PostgreSQL. Registration rate limiting пока in-memory и рассчитан на один экземпляр backend. Для горизонтального масштабирования его следует перенести в PostgreSQL/Redis.
 
-WebSocket/presence/broker будут проектироваться отдельно на этапе 2 вместе с realtime message delivery.
+WebSocket реализован поверх одного процесса через in-memory hub. Он подходит для MVP/single instance; для горизонтального масштабирования потребуется broker и durable sync stream следующего этапа.

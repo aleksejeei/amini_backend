@@ -1,5 +1,80 @@
 # Message routes
 
-Message API находится в стадии реализации этапа 2 и в текущей сборке не регистрируется.
+Message API реализован только для end-to-end encrypted direct messages. Plaintext не принимается.
 
-Старый plaintext/legacy payload контракт удалён. Итоговый API будет хранить только ciphertext, IV и per-device wrapped keys в соответствии с [MVP-ТЗ](../TZ_AMINI_MVP.md).
+## `POST /chats/{chat_id}/messages`
+
+Создаёт encrypted message. Также допускается `to` вместо `chat_id` для автоматического создания direct chat.
+
+```json
+{
+  "client_msg_id": "uuid",
+  "type": "text",
+  "ciphertext": "BASE64_AES_GCM_CIPHERTEXT",
+  "iv": "BASE64_12_BYTES",
+  "keys": [
+    {
+      "device_id": "device-uuid",
+      "wrapped_key": "BASE64_RSA_OAEP_WRAPPED_KEY",
+      "algorithm": "RSA-OAEP-SHA-256"
+    }
+  ],
+  "mentions": []
+}
+```
+
+Response `202 Accepted`:
+
+```json
+{
+  "message_id": "uuid",
+  "chat_id": "uuid",
+  "chat_seq": 42,
+  "status": "sent",
+  "duplicate": false,
+  "received_at": "2026-01-01T00:00:00Z"
+}
+```
+
+Правила:
+
+- `client_msg_id` обязателен и должен быть UUID;
+- `(sender_device_id, client_msg_id)` идемпотентен; повтор с тем же содержимым не создаёт дубликат;
+- `iv` после base64 decode обязан быть 96 бит;
+- `keys` должны точно совпадать с активными устройствами всех активных участников, иначе `422 KEY_MISMATCH`;
+- encrypted envelope ограничен 16 KiB;
+- в MVP поддерживается только `type=text`.
+
+## `GET /history?chat_id=<uuid>&limit=50&cursor=...`
+
+Возвращает историю чата в хронологическом порядке. Поддерживаются metadata filters:
+
+- `sender_id`;
+- `from` / `until` в RFC3339;
+- `type`.
+
+Для текущего устройства возвращается только его wrapped key. Если envelope для устройства отсутствует, сообщение возвращается как metadata placeholder с `available=false` и без `ciphertext`, `iv`, `key`.
+
+```json
+{
+  "items": [
+    {
+      "id": "uuid",
+      "chat_id": "uuid",
+      "sender_id": "uuid",
+      "sender_device_id": "uuid",
+      "client_msg_id": "uuid",
+      "chat_seq": 42,
+      "type": "text",
+      "ciphertext": "BASE64",
+      "iv": "BASE64",
+      "key": {"device_id": "uuid", "wrapped_key": "BASE64", "algorithm": "RSA-OAEP-SHA-256"},
+      "mentions": [],
+      "created_at": "2026-01-01T00:00:00Z",
+      "available": true,
+      "status": "delivered"
+    }
+  ],
+  "next_cursor": "opaque-cursor"
+}
+```

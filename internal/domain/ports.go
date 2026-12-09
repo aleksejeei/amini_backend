@@ -111,3 +111,23 @@ type AccessTokenProvider interface {
 	Issue(userID, sessionID, deviceID string) (AuthToken, error)
 	Parse(token string) (AccessTokenClaims, error)
 }
+
+type ChatRepository interface {
+	CreateDirectChat(ctx context.Context, input CreateDirectChatInput) (ChatWithMembers, error)
+	GetDirectChatByKey(ctx context.Context, directKey string) (ChatWithMembers, error)
+	ListChatsByUser(ctx context.Context, userID string) ([]Chat, error)
+	GetChatForUser(ctx context.Context, chatID, userID string) (ChatWithMembers, error)
+	ListActiveMembers(ctx context.Context, chatID string) ([]ChatMember, error)
+}
+
+type MessageRepository interface {
+	SaveEncryptedMessage(ctx context.Context, input NewMessageRecord) (StoredMessage, bool, error)
+	ListMessages(ctx context.Context, filter MessageHistoryFilter) ([]DeviceMessage, error)
+	GetDeviceMessage(ctx context.Context, messageID, userID, deviceID string) (DeviceMessage, error)
+	MarkMessageDelivered(ctx context.Context, input MessageReceiptInput) (MessageReceipt, error)
+	MarkChatRead(ctx context.Context, chatID, userID string, upToSeq int64, at time.Time) error
+}
+
+type SyncRepository interface {
+	GetLastSyncSeq(ctx context.Context, deviceID string) (int64, error)
+}

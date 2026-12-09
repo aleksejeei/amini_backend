@@ -1,5 +1,44 @@
 # Chat routes
 
-Chat API находится в стадии реализации этапа 2 и в текущей сборке не регистрируется.
+Текущая реализация покрывает direct chats. Group chats и membership management реализуются на следующем этапе.
 
-Старые endpoint'ы `/chats/direct` и `/chats/group` удалены как legacy. Итоговый контракт будет использовать чистый `POST /chats` с `type=direct|group` и зашифрованную message model из [MVP-ТЗ](../TZ_AMINI_MVP.md).
+Все routes требуют `Authorization: Bearer <access_token>` и используют общий error contract с `X-Request-Id`.
+
+## `POST /chats`
+
+Создаёт direct chat или возвращает уже существующий детерминированный chat для пары пользователей.
+
+```json
+{
+  "type": "direct",
+  "user_id": "target-user-uuid"
+}
+```
+
+Response `201 Created`:
+
+```json
+{
+  "chat": {
+    "id": "chat-uuid",
+    "type": "direct",
+    "created_by": "user-uuid",
+    "created_at": "2026-01-01T00:00:00Z",
+    "members": ["user-uuid", "target-user-uuid"]
+  }
+}
+```
+
+`type=group` пока возвращает `422 VALIDATION_ERROR`.
+
+## `GET /chats`
+
+Возвращает активные чаты текущего пользователя:
+
+```json
+{"items": [{"id": "chat-uuid", "type": "direct", "created_by": "user-uuid", "created_at": "2026-01-01T00:00:00Z"}]}
+```
+
+## `GET /chats/{chat_id}`
+
+Возвращает chat вместе со списком активных участников. Для неучастника возвращается `404 RESOURCE_NOT_FOUND`.

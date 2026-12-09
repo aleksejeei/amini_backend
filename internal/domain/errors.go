@@ -74,3 +74,10 @@ func (e *RefreshTokenReuseError) Error() string {
 func (e *RefreshTokenReuseError) Is(target error) bool {
 	return target == ErrRefreshTokenReused
 }
+
+var (
+	ErrChatNotFound    = errors.New("chat not found")
+	ErrNotChatMember   = errors.New("user is not a chat member")
+	ErrMessageNotFound = errors.New("message not found")
+	ErrKeyMismatch     = errors.New("key envelopes do not match active participant devices")
+)

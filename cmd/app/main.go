@@ -13,6 +13,7 @@ import (
 
 	"amini/internal/adapters/inbound/httpapi"
 	"amini/internal/adapters/inbound/origin"
+	websocketadapter "amini/internal/adapters/inbound/websocket"
 	"amini/internal/adapters/outbound/postgresstore"
 	"amini/internal/adapters/outbound/security"
 	"amini/internal/application"
@@ -76,7 +77,10 @@ func run(ctx context.Context, logger *slog.Logger) error {
 		return fmt.Errorf("create auth service: %w", err)
 	}
 	userService := application.NewUserService(repository)
-	deviceService := application.NewDeviceService(repository, repository, auditService)
+	realtimeHub := websocketadapter.NewHub()
+	deviceService := application.NewDeviceService(repository, repository, auditService, realtimeHub)
+	chatService := application.NewChatService(repository, repository, auditService)
+	messageService := application.NewMessageService(repository, repository, repository, realtimeHub)
 
 	originPolicy := origin.NewPolicy(cfg.Env, cfg.AllowedOrigins)
 	apiServer := httpapi.NewServer(
@@ -84,6 +88,8 @@ func run(ctx context.Context, logger *slog.Logger) error {
 		authService,
 		userService,
 		deviceService,
+		chatService,
+		messageService,
 		auditService,
 		repository,
 		httpapi.ServerConfig{
@@ -95,6 +101,8 @@ func run(ctx context.Context, logger *slog.Logger) error {
 		},
 		logger,
 	)
+	websocketHandler := websocketadapter.NewHandler(authService, messageService, chatService, repository, realtimeHub, originPolicy, cfg.WSAuthTimeout, logger)
+	apiServer.MountWebSocket(websocketHandler)
 
 	httpServer := &http.Server{
 		Addr:              cfg.HTTPAddr,

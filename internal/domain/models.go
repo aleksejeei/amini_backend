@@ -92,9 +92,10 @@ type AccessTokenClaims struct {
 }
 
 type AuthContext struct {
-	User    User
-	Device  Device
-	Session AuthSession
+	User                 User
+	Device               Device
+	Session              AuthSession
+	AccessTokenExpiresAt time.Time
 }
 
 type SecurityContext struct {
@@ -206,4 +207,79 @@ func DirectChatKey(firstUserID, secondUserID string) string {
 		return firstUserID + ":" + secondUserID
 	}
 	return secondUserID + ":" + firstUserID
+}
+
+type CreateDirectChatInput struct {
+	ID         string
+	DirectKey  string
+	CreatedBy  string
+	FirstUser  string
+	SecondUser string
+	CreatedAt  time.Time
+}
+
+type ChatWithMembers struct {
+	Chat    Chat
+	Members []ChatMember
+}
+
+type MessageKeyInput struct {
+	DeviceID   string
+	WrappedKey string
+	Algorithm  string
+}
+
+type NewMessageRecord struct {
+	ID             string
+	ChatID         string
+	SenderID       string
+	SenderDeviceID string
+	ClientMsgID    string
+	Type           string
+	Ciphertext     string
+	IV             string
+	Mentions       json.RawMessage
+	CreatedAt      time.Time
+	Keys           []MessageKeyInput
+	ParticipantIDs []string
+}
+
+type StoredMessage struct {
+	Message Message
+	Keys    []MessageKey
+}
+
+type MessageHistoryFilter struct {
+	ChatID       string
+	UserID       string
+	DeviceID     string
+	AfterSeq     int64
+	Limit        int
+	SenderID     string
+	Type         string
+	CreatedFrom  *time.Time
+	CreatedUntil *time.Time
+}
+
+type DeviceMessage struct {
+	Message Message
+	Key     *MessageKey
+	Status  *MessageReceipt
+}
+
+type MessageReceiptInput struct {
+	MessageID string
+	UserID    string
+	Status    MessageStatus
+	At        time.Time
+}
+
+type RealtimeEvent struct {
+	Type    string `json:"type"`
+	Payload any    `json:"payload,omitempty"`
+}
+
+type RealtimePublisher interface {
+	PublishToDevice(deviceID string, event RealtimeEvent)
+	DisconnectDevice(deviceID string, reason string)
 }

@@ -1,0 +1,159 @@
+package websocket
+
+import (
+	"sync"
+	"time"
+
+	"amini/internal/domain"
+
+	gorillaws "github.com/gorilla/websocket"
+)
+
+type client struct {
+	hub      *Hub
+	conn     websocketConn
+	send     chan outgoingEvent
+	userID   string
+	deviceID string
+
+	mu               sync.Mutex
+	tokenExpiresAt   time.Time
+	lastExpiryNotify time.Time
+	closed           bool
+}
+
+type websocketConn interface {
+	WriteJSON(value any) error
+	WriteControl(messageType int, data []byte, deadline time.Time) error
+	Close() error
+}
+
+type Hub struct {
+	mu            sync.RWMutex
+	clients       map[*client]struct{}
+	byDevice      map[string]map[*client]struct{}
+	userCounts    map[string]int
+	offlineTimers map[string]*time.Timer
+	offlineDelay  time.Duration
+}
+
+func NewHub() *Hub {
+	return &Hub{
+		clients: make(map[*client]struct{}), byDevice: make(map[string]map[*client]struct{}),
+		userCounts: make(map[string]int), offlineTimers: make(map[string]*time.Timer), offlineDelay: 10 * time.Second,
+	}
+}
+
+func (h *Hub) register(c *client) {
+	h.mu.Lock()
+	h.clients[c] = struct{}{}
+	if h.byDevice[c.deviceID] == nil {
+		h.byDevice[c.deviceID] = make(map[*client]struct{})
+	}
+	h.byDevice[c.deviceID][c] = struct{}{}
+	wasOffline := h.userCounts[c.userID] == 0
+	h.userCounts[c.userID]++
+	if timer := h.offlineTimers[c.userID]; timer != nil {
+		timer.Stop()
+		delete(h.offlineTimers, c.userID)
+	}
+	h.mu.Unlock()
+	if wasOffline {
+		h.broadcast(domain.RealtimeEvent{Type: "presence", Payload: map[string]any{"user_id": c.userID, "status": "online"}})
+	}
+}
+
+func (h *Hub) unregister(c *client) {
+	h.mu.Lock()
+	if _, ok := h.clients[c]; !ok {
+		h.mu.Unlock()
+		return
+	}
+	delete(h.clients, c)
+	if clients := h.byDevice[c.deviceID]; clients != nil {
+		delete(clients, c)
+		if len(clients) == 0 {
+			delete(h.byDevice, c.deviceID)
+		}
+	}
+	h.userCounts[c.userID]--
+	offline := h.userCounts[c.userID] <= 0
+	if offline {
+		delete(h.userCounts, c.userID)
+		userID := c.userID
+		h.offlineTimers[userID] = time.AfterFunc(h.offlineDelay, func() {
+			h.mu.Lock()
+			if h.userCounts[userID] > 0 {
+				delete(h.offlineTimers, userID)
+				h.mu.Unlock()
+				return
+			}
+			delete(h.offlineTimers, userID)
+			h.mu.Unlock()
+			h.broadcast(domain.RealtimeEvent{Type: "presence", Payload: map[string]any{"user_id": userID, "status": "offline"}})
+		})
+	}
+	h.mu.Unlock()
+}
+
+func (h *Hub) PublishToDevice(deviceID string, event domain.RealtimeEvent) {
+	h.mu.RLock()
+	clients := make([]*client, 0, len(h.byDevice[deviceID]))
+	for c := range h.byDevice[deviceID] {
+		clients = append(clients, c)
+	}
+	h.mu.RUnlock()
+	out := outgoingEvent{Type: event.Type, Payload: event.Payload}
+	for _, c := range clients {
+		c.enqueue(out)
+	}
+}
+
+func (h *Hub) DisconnectDevice(deviceID string, reason string) {
+	h.mu.RLock()
+	clients := make([]*client, 0, len(h.byDevice[deviceID]))
+	for c := range h.byDevice[deviceID] {
+		clients = append(clients, c)
+	}
+	h.mu.RUnlock()
+	for _, c := range clients {
+		_ = c.conn.WriteControl(gorillaws.CloseMessage, gorillaws.FormatCloseMessage(closeForbidden, reason), time.Now().Add(time.Second))
+		_ = c.conn.Close()
+	}
+}
+
+func (h *Hub) broadcast(event domain.RealtimeEvent) {
+	h.mu.RLock()
+	clients := make([]*client, 0, len(h.clients))
+	for c := range h.clients {
+		clients = append(clients, c)
+	}
+	h.mu.RUnlock()
+	out := outgoingEvent{Type: event.Type, Payload: event.Payload}
+	for _, c := range clients {
+		c.enqueue(out)
+	}
+}
+
+func (h *Hub) OnlineUsers() []string {
+	h.mu.RLock()
+	users := make([]string, 0, len(h.userCounts))
+	for userID := range h.userCounts {
+		users = append(users, userID)
+	}
+	h.mu.RUnlock()
+	return users
+}
+
+func (c *client) enqueue(event outgoingEvent) {
+	c.mu.Lock()
+	closed := c.closed
+	c.mu.Unlock()
+	if closed {
+		return
+	}
+	select {
+	case c.send <- event:
+	default:
+	}
+}

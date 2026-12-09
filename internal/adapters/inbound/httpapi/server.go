@@ -27,6 +27,8 @@ type Server struct {
 	auth                *application.AuthService
 	users               *application.UserService
 	devices             *application.DeviceService
+	chats               *application.ChatService
+	messages            *application.MessageService
 	audit               *application.AuditService
 	readiness           ReadinessChecker
 	config              ServerConfig
@@ -40,6 +42,8 @@ func NewServer(
 	auth *application.AuthService,
 	users *application.UserService,
 	devices *application.DeviceService,
+	chats *application.ChatService,
+	messages *application.MessageService,
 	audit *application.AuditService,
 	readiness ReadinessChecker,
 	config ServerConfig,
@@ -65,6 +69,10 @@ func (s *Server) Handler() http.Handler {
 	return s.requestIDMiddleware(s.securityHeadersMiddleware(s.recoverMiddleware(s.corsMiddleware(s.mux))))
 }
 
+func (s *Server) MountWebSocket(handler http.Handler) {
+	s.mux.Handle("GET /ws", handler)
+}
+
 func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 	s.mux.HandleFunc("GET /readyz", s.handleReadyz)
@@ -82,6 +90,12 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /devices", s.withAuth(s.handleRotateCurrentDeviceKey))
 	s.mux.HandleFunc("GET /devices", s.withAuth(s.handleListDevices))
 	s.mux.HandleFunc("DELETE /devices/{deviceID}", s.withAuth(s.handleRevokeDevice))
+
+	s.mux.HandleFunc("POST /chats", s.withAuth(s.handleCreateChat))
+	s.mux.HandleFunc("GET /chats", s.withAuth(s.handleListChats))
+	s.mux.HandleFunc("GET /chats/{chatID}", s.withAuth(s.handleGetChat))
+	s.mux.HandleFunc("POST /chats/{chatID}/messages", s.withAuth(s.handleSendMessage))
+	s.mux.HandleFunc("GET /history", s.withAuth(s.handleHistory))
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {

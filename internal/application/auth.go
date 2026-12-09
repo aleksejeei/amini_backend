@@ -352,6 +352,7 @@ func (s *AuthService) AuthenticateAccessToken(ctx context.Context, token string)
 		authContext.Session.LastSeenAt = now
 		authContext.Session.IdleExpiresAt = idleExpiresAt
 	}
+	authContext.AccessTokenExpiresAt = claims.ExpiresAt
 	return authContext, nil
 }
 

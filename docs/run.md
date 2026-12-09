@@ -82,10 +82,10 @@ curl http://localhost:8080/readyz
 | `LOGIN_MAX_ATTEMPTS` | `5` | Число неуспешных попыток входа до блокировки. |
 | `LOGIN_WINDOW` | `15m` | Окно подсчёта неуспешных попыток. |
 | `LOGIN_LOCKOUT` | `15m` | Длительность блокировки входа. |
-| `WS_AUTH_TIMEOUT` | `5s` | Зарезервировано для WebSocket этапа 2. |
+| `WS_AUTH_TIMEOUT` | `5s` | Время ожидания первого WebSocket `auth` события. |
 | `MAX_JSON_BODY_BYTES` | `1048576` | Максимальный размер JSON request body. |
 
-## Smoke-сценарий этапа 1
+## Smoke-сценарий authentication
 
 После запуска можно проверить основной flow. Для login требуется RSA public key в формате SPKI Base64. Пример генерации тестового ключа:
 

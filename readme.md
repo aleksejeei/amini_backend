@@ -4,7 +4,7 @@ Backend мессенджера Amini на Go и PostgreSQL. Репозитори
 
 Итоговое MVP-ТЗ находится в [docs/TZ_AMINI_MVP.md](docs/TZ_AMINI_MVP.md) и имеет приоритет над предварительными DOCX-документами из `d/`.
 
-## Текущий статус: этап 1
+## Текущий статус: этап 2
 
 Сейчас реализована безопасная identity/session/device foundation без legacy-совместимости:
 
@@ -25,7 +25,7 @@ Backend мессенджера Amini на Go и PostgreSQL. Репозитори
 - `/healthz` и `/readyz`;
 - поиск пользователей по префиксу username.
 
-Чаты, сообщения и WebSocket в текущем этапе намеренно не регистрируются: старый plaintext/legacy прототип удалён из API, а новый encrypted message contract будет реализован на этапе 2. Пустые файлы соответствующих пакетов оставлены как точки следующей реализации.
+Дополнительно реализован чистый encrypted messaging contract для direct chats: детерминированные direct chats, ciphertext-only сообщения, exact-match per-device key envelopes, идемпотентность по `client_msg_id`, история с per-device filtering и WebSocket auth внутри соединения. Group chats, offline sync stream, export/delete и retention относятся к следующему этапу.
 
 ## Быстрый запуск
 
@@ -47,7 +47,7 @@ curl http://localhost:8080/healthz
 
 > Важно: схема БД этапа 1 несовместима со старой схемой прототипа. Миграция старых данных не поддерживается. Если в Docker volume уже есть старая БД, приложение завершится с ошибкой legacy schema; для локальной разработки volume нужно пересоздать.
 
-## Основные endpoint'ы этапа 1
+## Основные endpoint'ы
 
 - `POST /register` — регистрация без auto-login;
 - `POST /login` — вход, создание/привязка устройства и выдача access token;
@@ -60,6 +60,10 @@ curl http://localhost:8080/healthz
 - `POST /devices` — замена ключа текущего session-bound устройства;
 - `GET /devices` — список устройств текущего пользователя;
 - `DELETE /devices/{device_id}` — отзыв устройства и его сессий;
+- `POST /chats`, `GET /chats`, `GET /chats/{chat_id}` — direct chats;
+- `POST /chats/{chat_id}/messages` — REST fallback отправки encrypted message;
+- `GET /history?chat_id=...` — keyset pagination истории с per-device envelope filtering;
+- `GET /ws` — WebSocket с auth внутри соединения;
 - `GET /healthz`, `GET /readyz` — health endpoints.
 
 ## Документация
@@ -69,6 +73,9 @@ curl http://localhost:8080/healthz
 - [Архитектура и модель работы](docs/architecture.md)
 - [Схема данных PostgreSQL](docs/database.md)
 - [HTTP API этапа 1](docs/routes/auth.md)
+- [Chat routes](docs/routes/chats.md)
+- [Message routes](docs/routes/messages.md)
+- [WebSocket API](docs/websocket.md)
 
 ## Качество
 
