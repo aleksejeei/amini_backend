@@ -42,3 +42,21 @@ Response `201 Created`:
 ## `GET /chats/{chat_id}`
 
 Возвращает chat вместе со списком активных участников. Для неучастника возвращается `404 RESOURCE_NOT_FOUND`.
+
+## Group chats этапа 3
+
+`POST /chats` также принимает:
+
+```json
+{"type":"group","name":"Team","member_ids":["user-uuid"]}
+```
+
+Создатель становится `owner`. Лимит — 50 участников.
+
+Membership management:
+
+- `POST /chats/{chat_id}/members` — добавить участника, body `{"user_id":"uuid","role":"member|admin"}`;
+- `DELETE /chats/{chat_id}/members/{user_id}` — исключить участника;
+- `PATCH /chats/{chat_id}/members/{user_id}` — изменить роль, body `{"role":"member|admin"}`.
+
+Новый или повторно добавленный участник видит историю только от текущего `chat_seq`. Исключённый участник не проходит membership authorization. Изменения генерируют realtime/durable `group_updated`.

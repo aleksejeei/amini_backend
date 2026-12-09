@@ -2,6 +2,7 @@ package domain
 
 import (
 	"context"
+	"encoding/json"
 	"time"
 )
 
@@ -113,6 +114,7 @@ type AccessTokenProvider interface {
 }
 
 type ChatRepository interface {
+	GroupChatRepository
 	CreateDirectChat(ctx context.Context, input CreateDirectChatInput) (ChatWithMembers, error)
 	GetDirectChatByKey(ctx context.Context, directKey string) (ChatWithMembers, error)
 	ListChatsByUser(ctx context.Context, userID string) ([]Chat, error)
@@ -126,8 +128,30 @@ type MessageRepository interface {
 	GetDeviceMessage(ctx context.Context, messageID, userID, deviceID string) (DeviceMessage, error)
 	MarkMessageDelivered(ctx context.Context, input MessageReceiptInput) (MessageReceipt, error)
 	MarkChatRead(ctx context.Context, chatID, userID string, upToSeq int64, at time.Time) error
+	CountUnreadMessages(ctx context.Context, userID string) (int, error)
 }
 
 type SyncRepository interface {
 	GetLastSyncSeq(ctx context.Context, deviceID string) (int64, error)
+}
+
+type GroupChatRepository interface {
+	CreateGroupChat(ctx context.Context, input CreateGroupChatInput) (ChatWithMembers, error)
+	AddChatMember(ctx context.Context, chatID, userID, actorID string, role ChatMemberRole, at time.Time) error
+	RemoveChatMember(ctx context.Context, chatID, userID string, at time.Time) error
+	ChangeChatMemberRole(ctx context.Context, chatID, userID string, role ChatMemberRole) error
+}
+
+type SyncEventRepository interface {
+	AppendDeviceEvent(ctx context.Context, deviceID, eventType string, payload json.RawMessage, at time.Time) (int64, error)
+	ListDeviceEvents(ctx context.Context, deviceID string, sinceSeq int64, limit int) ([]SyncEvent, error)
+}
+
+type PrivacyRepository interface {
+	ExportUserData(ctx context.Context, userID string) (map[string]any, error)
+	DeleteUserNow(ctx context.Context, userID string, purgeAfter, at time.Time) error
+}
+
+type RetentionRepository interface {
+	CleanupRetention(ctx context.Context, cfg RetentionConfig, now time.Time) error
 }

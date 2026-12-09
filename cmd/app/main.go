@@ -17,6 +17,7 @@ import (
 	"amini/internal/adapters/outbound/postgresstore"
 	"amini/internal/adapters/outbound/security"
 	"amini/internal/application"
+	"amini/internal/domain"
 	"amini/internal/infrastructure/config"
 	"amini/internal/infrastructure/logging"
 	"amini/internal/infrastructure/postgres"
@@ -78,9 +79,12 @@ func run(ctx context.Context, logger *slog.Logger) error {
 	}
 	userService := application.NewUserService(repository)
 	realtimeHub := websocketadapter.NewHub()
-	deviceService := application.NewDeviceService(repository, repository, auditService, realtimeHub)
-	chatService := application.NewChatService(repository, repository, auditService)
-	messageService := application.NewMessageService(repository, repository, repository, realtimeHub)
+	realtimePublisher := application.NewPersistentRealtimePublisher(repository, realtimeHub)
+	deviceService := application.NewDeviceService(repository, repository, auditService, realtimePublisher)
+	chatService := application.NewChatService(repository, repository, auditService, repository, realtimePublisher)
+	messageService := application.NewMessageService(repository, repository, repository, realtimePublisher)
+	syncService := application.NewSyncService(repository)
+	privacyService := application.NewPrivacyService(repository, auditService)
 
 	originPolicy := origin.NewPolicy(cfg.Env, cfg.AllowedOrigins)
 	apiServer := httpapi.NewServer(
@@ -90,6 +94,8 @@ func run(ctx context.Context, logger *slog.Logger) error {
 		deviceService,
 		chatService,
 		messageService,
+		syncService,
+		privacyService,
 		auditService,
 		repository,
 		httpapi.ServerConfig{
@@ -101,6 +107,7 @@ func run(ctx context.Context, logger *slog.Logger) error {
 		},
 		logger,
 	)
+	startRetentionWorker(ctx, repository, cfg, logger)
 	websocketHandler := websocketadapter.NewHandler(authService, messageService, chatService, repository, realtimeHub, originPolicy, cfg.WSAuthTimeout, logger)
 	apiServer.MountWebSocket(websocketHandler)
 
@@ -134,4 +141,27 @@ func run(ctx context.Context, logger *slog.Logger) error {
 		return fmt.Errorf("graceful shutdown: %w", err)
 	}
 	return nil
+}
+
+func startRetentionWorker(ctx context.Context, repository domain.RetentionRepository, cfg config.Config, logger *slog.Logger) {
+	runCleanup := func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		if err := repository.CleanupRetention(cleanupCtx, domain.RetentionConfig{MessageTTL: cfg.MessageRetention, DeviceEventTTL: cfg.DeviceEventRetention, SessionGraceTTL: cfg.SessionRetentionGrace}, time.Now().UTC()); err != nil {
+			logger.Warn("retention cleanup failed", slog.Any("error", err))
+		}
+	}
+	go runCleanup()
+	go func() {
+		ticker := time.NewTicker(time.Hour)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				runCleanup()
+			}
+		}
+	}()
 }

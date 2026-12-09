@@ -33,6 +33,9 @@ type Config struct {
 	TrustProxyHeaders     bool
 	WSAuthTimeout         time.Duration
 	MaxJSONBodyBytes      int64
+	MessageRetention      time.Duration
+	DeviceEventRetention  time.Duration
+	SessionRetentionGrace time.Duration
 }
 
 func Load() (Config, error) {
@@ -62,6 +65,9 @@ func Load() (Config, error) {
 		TrustProxyHeaders:     false,
 		WSAuthTimeout:         5 * time.Second,
 		MaxJSONBodyBytes:      1 << 20,
+		MessageRetention:      365 * 24 * time.Hour,
+		DeviceEventRetention:  30 * 24 * time.Hour,
+		SessionRetentionGrace: 30 * 24 * time.Hour,
 	}
 	if cfg.DatabaseURL == "" {
 		cfg.DatabaseURL = "postgres://amini:amini@localhost:5433/amini?sslmode=disable"
@@ -107,6 +113,15 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	if cfg.LoginMaxAttempts, err = intEnv("LOGIN_MAX_ATTEMPTS", cfg.LoginMaxAttempts); err != nil {
+		return Config{}, err
+	}
+	if cfg.MessageRetention, err = durationEnv("MESSAGE_RETENTION", cfg.MessageRetention); err != nil {
+		return Config{}, err
+	}
+	if cfg.DeviceEventRetention, err = durationEnv("DEVICE_EVENT_RETENTION", cfg.DeviceEventRetention); err != nil {
+		return Config{}, err
+	}
+	if cfg.SessionRetentionGrace, err = durationEnv("SESSION_RETENTION_GRACE", cfg.SessionRetentionGrace); err != nil {
 		return Config{}, err
 	}
 	if cfg.MaxJSONBodyBytes, err = int64Env("MAX_JSON_BODY_BYTES", cfg.MaxJSONBodyBytes); err != nil {

@@ -78,3 +78,14 @@ Response `202 Accepted`:
   "next_cursor": "opaque-cursor"
 }
 ```
+
+## Sync, unread и privacy этапа 3
+
+`GET /sync?since_seq=N&limit=200` возвращает durable per-device events в порядке `sync_seq`. В поток записываются message/message_sync/status/group/device/unread/notification events.
+
+После нового сообщения устройства получателя также получают:
+
+- `unread_update` с агрегированным `unread_count`;
+- neutral `notification` только с metadata (`chat_id`, `message_id`, `sender_id`, `priority`) и без plaintext/ciphertext/keys.
+
+`GET /me/export` возвращает machine-readable JSON пользователя, устройств, чатов и отправленных encrypted messages. `DELETE /me` немедленно обезличивает/блокирует пользователя, отзывает devices/sessions и создаёт deletion request с purge через 30 дней.

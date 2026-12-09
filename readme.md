@@ -4,7 +4,7 @@ Backend мессенджера Amini на Go и PostgreSQL. Репозитори
 
 Итоговое MVP-ТЗ находится в [docs/TZ_AMINI_MVP.md](docs/TZ_AMINI_MVP.md) и имеет приоритет над предварительными DOCX-документами из `d/`.
 
-## Текущий статус: этап 2
+## Текущий статус: этап 3
 
 Сейчас реализована безопасная identity/session/device foundation без legacy-совместимости:
 
@@ -25,7 +25,7 @@ Backend мессенджера Amini на Go и PostgreSQL. Репозитори
 - `/healthz` и `/readyz`;
 - поиск пользователей по префиксу username.
 
-Дополнительно реализован чистый encrypted messaging contract для direct chats: детерминированные direct chats, ciphertext-only сообщения, exact-match per-device key envelopes, идемпотентность по `client_msg_id`, история с per-device filtering и WebSocket auth внутри соединения. Group chats, offline sync stream, export/delete и retention относятся к следующему этапу.
+Дополнительно реализован чистый encrypted messaging contract для direct chats: детерминированные direct chats, ciphertext-only сообщения, exact-match per-device key envelopes, идемпотентность по `client_msg_id`, история с per-device filtering и WebSocket auth внутри соединения. Реализованы group chats, membership boundaries, durable per-device sync stream, unread/neutral notifications, export/delete и retention cleanup worker.
 
 ## Быстрый запуск
 

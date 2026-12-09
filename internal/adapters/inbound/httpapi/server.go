@@ -29,6 +29,8 @@ type Server struct {
 	devices             *application.DeviceService
 	chats               *application.ChatService
 	messages            *application.MessageService
+	sync                *application.SyncService
+	privacy             *application.PrivacyService
 	audit               *application.AuditService
 	readiness           ReadinessChecker
 	config              ServerConfig
@@ -44,6 +46,8 @@ func NewServer(
 	devices *application.DeviceService,
 	chats *application.ChatService,
 	messages *application.MessageService,
+	sync *application.SyncService,
+	privacy *application.PrivacyService,
 	audit *application.AuditService,
 	readiness ReadinessChecker,
 	config ServerConfig,
@@ -96,6 +100,12 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /chats/{chatID}", s.withAuth(s.handleGetChat))
 	s.mux.HandleFunc("POST /chats/{chatID}/messages", s.withAuth(s.handleSendMessage))
 	s.mux.HandleFunc("GET /history", s.withAuth(s.handleHistory))
+	s.mux.HandleFunc("POST /chats/{chatID}/members", s.withAuth(s.handleAddChatMember))
+	s.mux.HandleFunc("DELETE /chats/{chatID}/members/{userID}", s.withAuth(s.handleRemoveChatMember))
+	s.mux.HandleFunc("PATCH /chats/{chatID}/members/{userID}", s.withAuth(s.handleChangeChatMemberRole))
+	s.mux.HandleFunc("GET /sync", s.withAuth(s.handleSync))
+	s.mux.HandleFunc("GET /me/export", s.withAuth(s.handleExportMe))
+	s.mux.HandleFunc("DELETE /me", s.withAuth(s.handleDeleteMe))
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {

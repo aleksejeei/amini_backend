@@ -283,3 +283,25 @@ type RealtimePublisher interface {
 	PublishToDevice(deviceID string, event RealtimeEvent)
 	DisconnectDevice(deviceID string, reason string)
 }
+
+type CreateGroupChatInput struct {
+	ID        string
+	Title     string
+	CreatedBy string
+	MemberIDs []string
+	CreatedAt time.Time
+}
+
+type SyncEvent struct {
+	DeviceID  string          `json:"device_id"`
+	SyncSeq   int64           `json:"sync_seq"`
+	EventType string          `json:"event_type"`
+	Payload   json.RawMessage `json:"payload"`
+	CreatedAt time.Time       `json:"created_at"`
+}
+
+type RetentionConfig struct {
+	MessageTTL      time.Duration
+	DeviceEventTTL  time.Duration
+	SessionGraceTTL time.Duration
+}

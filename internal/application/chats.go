@@ -12,13 +12,26 @@ import (
 )
 
 type ChatService struct {
-	chats domain.ChatRepository
-	users domain.UserRepository
-	audit *AuditService
+	chats        domain.ChatRepository
+	users        domain.UserRepository
+	audit        *AuditService
+	publisher    domain.RealtimePublisher
+	chatsDevices domain.DeviceRepository
 }
 
-func NewChatService(chats domain.ChatRepository, users domain.UserRepository, audit *AuditService) *ChatService {
-	return &ChatService{chats: chats, users: users, audit: audit}
+func NewChatService(chats domain.ChatRepository, users domain.UserRepository, audit *AuditService, devices ...any) *ChatService {
+	s := &ChatService{chats: chats, users: users, audit: audit}
+	if len(devices) > 0 {
+		if repo, ok := devices[0].(domain.DeviceRepository); ok {
+			s.chatsDevices = repo
+		}
+		if len(devices) > 1 {
+			if pub, ok := devices[1].(domain.RealtimePublisher); ok {
+				s.publisher = pub
+			}
+		}
+	}
+	return s
 }
 
 func (s *ChatService) CreateDirectChat(ctx context.Context, creatorUserID, targetUserID string, securityContext domain.SecurityContext) (domain.ChatWithMembers, error) {
@@ -76,4 +89,115 @@ func (s *ChatService) GetChat(ctx context.Context, userID, chatID string) (domai
 		return domain.ChatWithMembers{}, err
 	}
 	return s.chats.GetChatForUser(ctx, chatID, userID)
+}
+
+type GroupChatInput struct {
+	Name      string
+	MemberIDs []string
+	Security  domain.SecurityContext
+}
+
+func (s *ChatService) CreateGroupChat(ctx context.Context, creatorUserID string, input GroupChatInput) (domain.ChatWithMembers, error) {
+	title := strings.TrimSpace(input.Name)
+	if title == "" || len([]rune(title)) > 128 {
+		return domain.ChatWithMembers{}, domain.NewValidationError("name", "must contain 1-128 characters")
+	}
+	seen := map[string]bool{creatorUserID: true}
+	members := make([]string, 0, len(input.MemberIDs))
+	for _, userID := range input.MemberIDs {
+		userID = strings.TrimSpace(userID)
+		if err := validateUUID(userID, "member_ids"); err != nil {
+			return domain.ChatWithMembers{}, err
+		}
+		if seen[userID] {
+			continue
+		}
+		user, err := s.users.GetUserByID(ctx, userID)
+		if err != nil {
+			return domain.ChatWithMembers{}, err
+		}
+		if user.Status != domain.UserStatusActive {
+			return domain.ChatWithMembers{}, domain.ErrUserNotFound
+		}
+		seen[userID] = true
+		members = append(members, userID)
+	}
+	if len(members)+1 > 50 {
+		return domain.ChatWithMembers{}, domain.NewValidationError("member_ids", "must contain at most 49 other members")
+	}
+	chat, err := s.chats.CreateGroupChat(ctx, domain.CreateGroupChatInput{ID: uuid.NewString(), Title: title, CreatedBy: creatorUserID, MemberIDs: members, CreatedAt: time.Now().UTC()})
+	if err == nil {
+		s.publishGroupEvent(ctx, chat, "group_updated", map[string]any{"chat_id": chat.Chat.ID, "action": "created"})
+	}
+	return chat, err
+}
+
+func (s *ChatService) ChangeMembership(ctx context.Context, actorID, chatID, targetUserID, action string, role domain.ChatMemberRole) error {
+	chat, err := s.chats.GetChatForUser(ctx, chatID, actorID)
+	if err != nil {
+		return err
+	}
+	if chat.Chat.Type != domain.ChatTypeGroup {
+		return domain.NewValidationError("chat_id", "must be a group chat")
+	}
+	var actorRole domain.ChatMemberRole
+	var targetRole domain.ChatMemberRole
+	for _, member := range chat.Members {
+		if member.UserID == actorID {
+			actorRole = member.Role
+		}
+		if member.UserID == targetUserID {
+			targetRole = member.Role
+		}
+	}
+	if actorRole != domain.ChatMemberRoleOwner && actorRole != domain.ChatMemberRoleAdmin {
+		return domain.ErrAccessDenied
+	}
+	if targetRole == domain.ChatMemberRoleOwner && actorRole != domain.ChatMemberRoleOwner {
+		return domain.ErrAccessDenied
+	}
+	now := time.Now().UTC()
+	switch action {
+	case "add":
+		if len(chat.Members) >= 50 {
+			return domain.NewValidationError("member_ids", "group member limit exceeded")
+		}
+		if err := validateUUID(targetUserID, "user_id"); err != nil {
+			return err
+		}
+		if _, err := s.users.GetUserByID(ctx, targetUserID); err != nil {
+			return err
+		}
+		err = s.chats.AddChatMember(ctx, chatID, targetUserID, actorID, role, now)
+	case "remove":
+		if targetRole == domain.ChatMemberRoleOwner {
+			return domain.ErrAccessDenied
+		}
+		err = s.chats.RemoveChatMember(ctx, chatID, targetUserID, now)
+	case "role":
+		if actorRole != domain.ChatMemberRoleOwner || targetRole == domain.ChatMemberRoleOwner {
+			return domain.ErrAccessDenied
+		}
+		err = s.chats.ChangeChatMemberRole(ctx, chatID, targetUserID, role)
+	default:
+		return domain.NewValidationError("action", "is unsupported")
+	}
+	if err == nil {
+		s.publishGroupEvent(ctx, chat, "group_updated", map[string]any{"chat_id": chatID, "action": action, "user_id": targetUserID, "role": role})
+	}
+	return err
+}
+
+func (s *ChatService) publishGroupEvent(ctx context.Context, chat domain.ChatWithMembers, eventType string, payload map[string]any) {
+	if s.publisher == nil {
+		return
+	}
+	for _, member := range chat.Members {
+		devices, err := s.chatsDevices.ListActiveDevicesByUser(ctx, member.UserID)
+		if err == nil {
+			for _, device := range devices {
+				s.publisher.PublishToDevice(device.ID, domain.RealtimeEvent{Type: eventType, Payload: payload})
+			}
+		}
+	}
 }

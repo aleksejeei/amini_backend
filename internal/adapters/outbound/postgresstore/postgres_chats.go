@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"amini/internal/domain"
 
@@ -161,4 +162,76 @@ func (s *Store) ListActiveMembers(ctx context.Context, chatID string) ([]domain.
 		members = append(members, member)
 	}
 	return members, rows.Err()
+}
+
+func (s *Store) CreateGroupChat(ctx context.Context, input domain.CreateGroupChatInput) (domain.ChatWithMembers, error) {
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return domain.ChatWithMembers{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	chat, err := scanChat(tx.QueryRow(ctx, `
+		INSERT INTO chats (id,type,title,direct_key,created_by,created_at) VALUES ($1,'group',$2,NULL,$3,$4)
+		RETURNING id,type,title,created_by,created_at`, input.ID, input.Title, input.CreatedBy, input.CreatedAt))
+	if err != nil {
+		return domain.ChatWithMembers{}, fmt.Errorf("create group chat: %w", err)
+	}
+	if _, err = tx.Exec(ctx, `INSERT INTO chat_counters(chat_id) VALUES($1)`, chat.ID); err != nil {
+		return domain.ChatWithMembers{}, err
+	}
+	members := make([]domain.ChatMember, 0, len(input.MemberIDs)+1)
+	for _, userID := range append([]string{input.CreatedBy}, input.MemberIDs...) {
+		role := "member"
+		if userID == input.CreatedBy {
+			role = "owner"
+		}
+		member, err := scanChatMember(tx.QueryRow(ctx, `
+			INSERT INTO chat_members(chat_id,user_id,role,joined_at,visible_from_seq) VALUES($1,$2,$3,$4,0)
+			RETURNING chat_id,user_id,role,joined_at,left_at,visible_from_seq,last_read_seq`, chat.ID, userID, role, input.CreatedAt))
+		if err != nil {
+			return domain.ChatWithMembers{}, fmt.Errorf("create group member: %w", err)
+		}
+		members = append(members, member)
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return domain.ChatWithMembers{}, err
+	}
+	return domain.ChatWithMembers{Chat: chat, Members: members}, nil
+}
+
+func (s *Store) AddChatMember(ctx context.Context, chatID, userID, actorID string, role domain.ChatMemberRole, at time.Time) error {
+	var seq int64
+	if err := s.pool.QueryRow(ctx, `SELECT last_seq FROM chat_counters WHERE chat_id=$1`, chatID).Scan(&seq); err != nil {
+		return fmt.Errorf("load chat sequence: %w", err)
+	}
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO chat_members(chat_id,user_id,role,joined_at,visible_from_seq) VALUES($1,$2,$3,$4,$5)
+		ON CONFLICT(chat_id,user_id) DO UPDATE SET role=EXCLUDED.role,joined_at=EXCLUDED.joined_at,left_at=NULL,visible_from_seq=EXCLUDED.visible_from_seq,last_read_seq=0
+	`, chatID, userID, string(role), at, seq)
+	if err != nil {
+		return fmt.Errorf("add chat member: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) RemoveChatMember(ctx context.Context, chatID, userID string, at time.Time) error {
+	tag, err := s.pool.Exec(ctx, `UPDATE chat_members SET left_at=$3 WHERE chat_id=$1 AND user_id=$2 AND left_at IS NULL`, chatID, userID, at)
+	if err != nil {
+		return fmt.Errorf("remove chat member: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return domain.ErrNotChatMember
+	}
+	return nil
+}
+
+func (s *Store) ChangeChatMemberRole(ctx context.Context, chatID, userID string, role domain.ChatMemberRole) error {
+	tag, err := s.pool.Exec(ctx, `UPDATE chat_members SET role=$3 WHERE chat_id=$1 AND user_id=$2 AND left_at IS NULL`, chatID, userID, string(role))
+	if err != nil {
+		return fmt.Errorf("change chat member role: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return domain.ErrNotChatMember
+	}
+	return nil
 }

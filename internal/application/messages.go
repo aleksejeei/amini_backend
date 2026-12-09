@@ -76,10 +76,6 @@ func (s *MessageService) SendMessage(ctx context.Context, input SendMessageInput
 	if err != nil {
 		return SendMessageResult{}, err
 	}
-	if chat.Chat.Type != domain.ChatTypeDirect {
-		return SendMessageResult{}, domain.NewValidationError("chat_id", "group messages are not implemented yet")
-	}
-
 	violations := validateEncryptedMessageInput(input)
 	if len(violations) > 0 {
 		return SendMessageResult{}, domain.NewValidationErrors(violations)
@@ -222,6 +218,24 @@ func (s *MessageService) publishMessage(basePayload map[string]any, senderID, se
 			continue
 		}
 		s.publisher.PublishToDevice(key.DeviceID, domain.RealtimeEvent{Type: "message", Payload: payload})
+	}
+	notified := make(map[string]bool)
+	for _, key := range keys {
+		if key.UserID == senderID || notified[key.UserID] {
+			continue
+		}
+		notified[key.UserID] = true
+		count, err := s.messages.CountUnreadMessages(context.Background(), key.UserID)
+		if err != nil {
+			continue
+		}
+		for _, target := range keys {
+			if target.UserID != key.UserID {
+				continue
+			}
+			s.publisher.PublishToDevice(target.DeviceID, domain.RealtimeEvent{Type: "unread_update", Payload: map[string]any{"unread_count": count}})
+			s.publisher.PublishToDevice(target.DeviceID, domain.RealtimeEvent{Type: "notification", Payload: map[string]any{"chat_id": basePayload["chat_id"], "message_id": basePayload["id"], "sender_id": senderID, "priority": "normal"}})
+		}
 	}
 }
 

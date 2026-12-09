@@ -10,8 +10,10 @@ import (
 )
 
 type createChatRequest struct {
-	Type   string `json:"type"`
-	UserID string `json:"user_id"`
+	Type      string   `json:"type"`
+	UserID    string   `json:"user_id"`
+	Name      string   `json:"name"`
+	MemberIDs []string `json:"member_ids"`
 }
 
 type chatResponse struct {
@@ -32,12 +34,17 @@ func (s *Server) handleCreateChat(w http.ResponseWriter, r *http.Request) {
 	if request.Type == "" {
 		request.Type = "direct"
 	}
-	if request.Type != "direct" {
-		writeValidationFailure(w, r, domain.NewValidationError("type", "must be direct in the current implementation"))
+	authContext := currentAuth(r)
+	var chat domain.ChatWithMembers
+	var err error
+	if request.Type == "direct" {
+		chat, err = s.chats.CreateDirectChat(r.Context(), authContext.User.ID, request.UserID, securityContext(r, s.config.TrustProxyHeaders))
+	} else if request.Type == "group" {
+		chat, err = s.chats.CreateGroupChat(r.Context(), authContext.User.ID, application.GroupChatInput{Name: request.Name, MemberIDs: request.MemberIDs, Security: securityContext(r, s.config.TrustProxyHeaders)})
+	} else {
+		writeValidationFailure(w, r, domain.NewValidationError("type", "must be direct or group"))
 		return
 	}
-	authContext := currentAuth(r)
-	chat, err := s.chats.CreateDirectChat(r.Context(), authContext.User.ID, request.UserID, securityContext(r, s.config.TrustProxyHeaders))
 	if err != nil {
 		s.writeChatError(w, r, err, "create direct chat")
 		return
@@ -67,6 +74,57 @@ func (s *Server) handleGetChat(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"chat": toChatResponse(chat)})
 }
 
+type membershipRequest struct {
+	UserID string `json:"user_id"`
+	Role   string `json:"role"`
+}
+
+func validChatRole(role string) bool { return role == "member" || role == "admin" }
+
+func (s *Server) handleAddChatMember(w http.ResponseWriter, r *http.Request) {
+	var request membershipRequest
+	if err := decodeJSON(w, r, &request, s.config.MaxJSONBodyBytes); err != nil {
+		writeDecodeError(w, r, err)
+		return
+	}
+	role := request.Role
+	if role == "" {
+		role = "member"
+	}
+	if !validChatRole(role) {
+		writeValidationFailure(w, r, domain.NewValidationError("role", "must be member or admin"))
+		return
+	}
+	if err := s.chats.ChangeMembership(r.Context(), currentAuth(r).User.ID, r.PathValue("chatID"), request.UserID, "add", domain.ChatMemberRole(role)); err != nil {
+		s.writeChatError(w, r, err, "add chat member")
+		return
+	}
+	writeNoContent(w)
+}
+func (s *Server) handleRemoveChatMember(w http.ResponseWriter, r *http.Request) {
+	if err := s.chats.ChangeMembership(r.Context(), currentAuth(r).User.ID, r.PathValue("chatID"), r.PathValue("userID"), "remove", domain.ChatMemberRoleMember); err != nil {
+		s.writeChatError(w, r, err, "remove chat member")
+		return
+	}
+	writeNoContent(w)
+}
+func (s *Server) handleChangeChatMemberRole(w http.ResponseWriter, r *http.Request) {
+	var request membershipRequest
+	if err := decodeJSON(w, r, &request, s.config.MaxJSONBodyBytes); err != nil {
+		writeDecodeError(w, r, err)
+		return
+	}
+	if !validChatRole(request.Role) {
+		writeValidationFailure(w, r, domain.NewValidationError("role", "must be member or admin"))
+		return
+	}
+	if err := s.chats.ChangeMembership(r.Context(), currentAuth(r).User.ID, r.PathValue("chatID"), r.PathValue("userID"), "role", domain.ChatMemberRole(request.Role)); err != nil {
+		s.writeChatError(w, r, err, "change chat member role")
+		return
+	}
+	writeNoContent(w)
+}
+
 func (s *Server) writeChatError(w http.ResponseWriter, r *http.Request, err error, operation string) {
 	switch {
 	case writeValidationError(w, r, err):
@@ -84,5 +142,3 @@ func toChatResponse(chat domain.ChatWithMembers) chatResponse {
 	}
 	return chatResponse{ID: chat.Chat.ID, Type: string(chat.Chat.Type), Title: chat.Chat.Title, CreatedBy: chat.Chat.CreatedBy, CreatedAt: chat.Chat.CreatedAt, Members: members}
 }
-
-var _ = application.SendMessageInput{}

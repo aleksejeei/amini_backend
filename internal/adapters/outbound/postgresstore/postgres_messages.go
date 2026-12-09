@@ -203,6 +203,7 @@ func (s *Store) ListMessages(ctx context.Context, filter domain.MessageHistoryFi
 	}
 	args = append(args, filter.DeviceID, filter.UserID, filter.Limit)
 	deviceArg, userArg, limitArg := len(args)-2, len(args)-1, len(args)
+	where = append(where, fmt.Sprintf("m.chat_seq >= (SELECT visible_from_seq FROM chat_members WHERE chat_id = m.chat_id AND user_id = $%d AND left_at IS NULL)", userArg))
 
 	query := `
 		SELECT m.` + strings.ReplaceAll(messageColumns, ", ", ", m.") + `,
@@ -345,4 +346,13 @@ func (s *Store) MarkChatRead(ctx context.Context, chatID, userID string, upToSeq
 		return fmt.Errorf("commit mark read: %w", err)
 	}
 	return nil
+}
+
+func (s *Store) CountUnreadMessages(ctx context.Context, userID string) (int, error) {
+	var count int
+	err := s.pool.QueryRow(ctx, `SELECT count(*) FROM chat_members cm JOIN messages m ON m.chat_id=cm.chat_id WHERE cm.user_id=$1 AND cm.left_at IS NULL AND m.sender_id<>$1 AND m.chat_seq>cm.last_read_seq AND m.chat_seq>=cm.visible_from_seq`, userID).Scan(&count)
+	if err != nil {
+		return 0, fmt.Errorf("count unread messages: %w", err)
+	}
+	return count, nil
 }
