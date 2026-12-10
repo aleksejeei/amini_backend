@@ -3,6 +3,7 @@ package domain
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"time"
 )
 
@@ -16,14 +17,11 @@ type CreateUserInput struct {
 }
 
 type NewDeviceRecord struct {
-	ID             string
-	UserID         string
-	Name           string
-	PublicKey      string
-	KeyAlgorithm   string
-	KeyFingerprint string
-	CreatedAt      time.Time
-	LastSeenAt     time.Time
+	ID         string
+	UserID     string
+	Name       string
+	CreatedAt  time.Time
+	LastSeenAt time.Time
 }
 
 type NewSessionRecord struct {
@@ -32,7 +30,6 @@ type NewSessionRecord struct {
 	DeviceID          string
 	CreatedAt         time.Time
 	LastSeenAt        time.Time
-	IdleExpiresAt     time.Time
 	AbsoluteExpiresAt time.Time
 	IP                string
 	UserAgent         string
@@ -47,11 +44,10 @@ type NewRefreshTokenRecord struct {
 }
 
 type RotateRefreshTokenInput struct {
-	PresentedTokenHash   string
-	NewToken             NewRefreshTokenRecord
-	SessionLastSeenAt    time.Time
-	SessionIdleExpiresAt time.Time
-	Now                  time.Time
+	PresentedTokenHash string
+	NewToken           NewRefreshTokenRecord
+	SessionLastSeenAt  time.Time
+	Now                time.Time
 }
 
 type AuditEventInput struct {
@@ -81,13 +77,14 @@ type DeviceRepository interface {
 	CreateSessionWithExistingDevice(ctx context.Context, deviceID string, session NewSessionRecord, refreshToken NewRefreshTokenRecord) (Device, AuthSession, error)
 	ListDevicesByUser(ctx context.Context, userID string) ([]Device, error)
 	ListActiveDevicesByUser(ctx context.Context, userID string) ([]Device, error)
-	RotateDeviceKey(ctx context.Context, userID, deviceID, name, publicKey, algorithm, fingerprint string) (Device, error)
+	RegisterDeviceKey(ctx context.Context, userID, deviceID, publicKey, fingerprint string) (Device, error)
+	RenameDevice(ctx context.Context, userID, deviceID, name string) (Device, error)
 	RevokeDeviceAndSessions(ctx context.Context, userID, deviceID, reason string, revokedAt time.Time) (Device, error)
 }
 
 type SessionRepository interface {
 	GetAuthContext(ctx context.Context, sessionID string) (AuthContext, error)
-	TouchSession(ctx context.Context, sessionID string, seenAt, idleExpiresAt time.Time) error
+	TouchSession(ctx context.Context, sessionID string, seenAt time.Time) error
 	RotateRefreshToken(ctx context.Context, input RotateRefreshTokenInput) (AuthContext, error)
 	RevokeSession(ctx context.Context, sessionID, reason string, revokedAt time.Time) error
 	RevokeAllUserSessions(ctx context.Context, userID, reason string, revokedAt time.Time) error
@@ -116,23 +113,12 @@ type AccessTokenProvider interface {
 type ChatRepository interface {
 	GroupChatRepository
 	CreateDirectChat(ctx context.Context, input CreateDirectChatInput) (ChatWithMembers, error)
-	GetDirectChatByKey(ctx context.Context, directKey string) (ChatWithMembers, error)
+	GetDirectChatByID(ctx context.Context, chatID string) (ChatWithMembers, error)
 	ListChatsByUser(ctx context.Context, userID string) ([]Chat, error)
 	GetChatForUser(ctx context.Context, chatID, userID string) (ChatWithMembers, error)
+	GetChatMember(ctx context.Context, chatID, userID string) (ChatMember, error)
 	ListActiveMembers(ctx context.Context, chatID string) ([]ChatMember, error)
-}
-
-type MessageRepository interface {
-	SaveEncryptedMessage(ctx context.Context, input NewMessageRecord, eventFactories ...MessageEventFactory) (StoredMessage, bool, error)
-	ListMessages(ctx context.Context, filter MessageHistoryFilter) ([]DeviceMessage, error)
-	GetDeviceMessage(ctx context.Context, messageID, userID, deviceID string) (DeviceMessage, error)
-	MarkMessageDelivered(ctx context.Context, input MessageReceiptInput) (MessageReceipt, error)
-	MarkChatRead(ctx context.Context, chatID, userID string, upToSeq int64, at time.Time) error
-	CountUnreadMessages(ctx context.Context, userID string) (int, error)
-}
-
-type SyncRepository interface {
-	GetLastSyncSeq(ctx context.Context, deviceID string) (int64, error)
+	SetChatNotificationsMuted(ctx context.Context, chatID, userID string, muted bool) error
 }
 
 type GroupChatRepository interface {
@@ -142,9 +128,54 @@ type GroupChatRepository interface {
 	ChangeChatMemberRole(ctx context.Context, chatID, userID string, role ChatMemberRole) error
 }
 
+type MessageRepository interface {
+	SaveEncryptedMessage(ctx context.Context, input NewMessageRecord, eventFactories ...MessageEventFactory) (StoredMessage, bool, error)
+	ListMessages(ctx context.Context, filter MessageHistoryFilter) ([]DeviceMessage, error)
+	GetDeviceMessage(ctx context.Context, messageID, userID, deviceID string) (DeviceMessage, error)
+	MarkMessageDelivered(ctx context.Context, input MessageReceiptInput) (MessageReceipt, error)
+	MarkChatRead(ctx context.Context, chatID, userID string, upToSeq int64, at time.Time) error
+	CountUnreadMessages(ctx context.Context, userID string) (int, error)
+	CountUnreadMessagesInChat(ctx context.Context, chatID, userID string) (int, error)
+}
+
+type SyncRepository interface {
+	GetLastSyncSeq(ctx context.Context, deviceID string) (int64, error)
+}
+
 type SyncEventRepository interface {
 	AppendDeviceEvent(ctx context.Context, deviceID, eventType string, payload json.RawMessage, at time.Time) (int64, error)
 	ListDeviceEvents(ctx context.Context, deviceID string, sinceSeq int64, limit int) ([]SyncEvent, error)
+}
+
+type FileRepository interface {
+	CreateFile(ctx context.Context, file File) error
+	GetFileForUser(ctx context.Context, fileID, userID string) (File, error)
+	ListExpiredFiles(ctx context.Context, before time.Time, limit int) ([]File, error)
+	DeleteFile(ctx context.Context, fileID string) error
+}
+
+type FileStorage interface {
+	Save(ctx context.Context, storagePath string, reader io.Reader) (int64, error)
+	Open(ctx context.Context, storagePath string) (io.ReadCloser, error)
+	Delete(ctx context.Context, storagePath string) error
+}
+
+type PushRepository interface {
+	UpsertPushSubscription(ctx context.Context, subscription PushSubscription) (PushSubscription, error)
+	ListPushSubscriptionsByUser(ctx context.Context, userID string) ([]PushSubscription, error)
+	DeletePushSubscription(ctx context.Context, deviceID string) error
+	DeletePushSubscriptionByEndpoint(ctx context.Context, endpoint string) error
+}
+
+type PushSender interface {
+	Send(ctx context.Context, subscription PushSubscription, payload []byte) error
+}
+
+type KeyBackupRepository interface {
+	UpsertKeyBackup(ctx context.Context, backup KeyBackup) (KeyBackup, error)
+	GetKeyBackup(ctx context.Context, userID, deviceID string) (KeyBackup, error)
+	ListKeyBackupsByUser(ctx context.Context, userID string) ([]KeyBackup, error)
+	DeleteKeyBackup(ctx context.Context, userID, deviceID string) error
 }
 
 type PrivacyRepository interface {

@@ -15,7 +15,7 @@ type rowScanner interface {
 	Scan(dest ...any) error
 }
 
-const userColumns = `id, username, username_normalized, status, role, consent_policy_version, consent_at, created_at, updated_at`
+const userColumns = `id::text, username, username_normalized, status, role, consent_policy_version, consent_at, created_at, updated_at`
 
 func scanUser(scanner rowScanner) (domain.User, error) {
 	var user domain.User
@@ -39,7 +39,7 @@ func scanUser(scanner rowScanner) (domain.User, error) {
 func (s *Store) CreateUser(ctx context.Context, input domain.CreateUserInput) (domain.User, error) {
 	user, err := scanUser(s.pool.QueryRow(ctx, `
 		INSERT INTO users (id, username, username_normalized, password_hash, consent_policy_version, consent_at)
-		VALUES ($1, $2, $3, $4, $5, $6)
+		VALUES ($1::uuid, $2, $3, $4, $5, $6)
 		RETURNING `+userColumns,
 		input.ID,
 		input.Username,
@@ -91,7 +91,7 @@ func (s *Store) GetUserByID(ctx context.Context, userID string) (domain.User, er
 	user, err := scanUser(s.pool.QueryRow(ctx, `
 		SELECT `+userColumns+`
 		FROM users
-		WHERE id = $1
+		WHERE id = $1::uuid
 	`, userID))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -142,7 +142,7 @@ func (s *Store) UpdatePasswordAndRevokeSessions(ctx context.Context, userID, pas
 		UPDATE users
 		SET password_hash = $2,
 		    updated_at = now()
-		WHERE id = $1 AND status <> 'deleted'
+		WHERE id = $1::uuid AND status <> 'deleted'
 	`, userID, passwordHash)
 	if err != nil {
 		return fmt.Errorf("update password: %w", err)

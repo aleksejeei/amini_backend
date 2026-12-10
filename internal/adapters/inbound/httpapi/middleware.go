@@ -164,7 +164,7 @@ func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		token := bearerToken(r)
 		if token == "" {
-			writeError(w, r, http.StatusUnauthorized, "TOKEN_INVALID", "Authorization Bearer token is required")
+			writeError(w, r, http.StatusUnauthorized, "TOKEN_MISSING", "Authorization Bearer token is required")
 			return
 		}
 
@@ -174,10 +174,10 @@ func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
 			case errors.Is(err, domain.ErrTokenExpired):
 				s.recordSecurityTokenEvent(r, "security.token_expired", "TOKEN_EXPIRED")
 				writeError(w, r, http.StatusUnauthorized, "TOKEN_EXPIRED", "access token or session is expired")
-			case errors.Is(err, domain.ErrUserInactive):
-				s.recordSecurityTokenEvent(r, "security.user_inactive_access", "ACCESS_DENIED")
-				writeError(w, r, http.StatusForbidden, "ACCESS_DENIED", "user is not active")
-			case errors.Is(err, domain.ErrInvalidToken):
+			case errors.Is(err, domain.ErrAccountBlocked), errors.Is(err, domain.ErrUserInactive):
+				s.recordSecurityTokenEvent(r, "security.user_inactive_access", "ACCOUNT_BLOCKED")
+				writeError(w, r, http.StatusForbidden, "ACCOUNT_BLOCKED", "account is blocked or deleted")
+			case errors.Is(err, domain.ErrDeviceRevoked), errors.Is(err, domain.ErrInvalidToken):
 				s.recordSecurityTokenEvent(r, "security.token_invalid", "TOKEN_INVALID")
 				writeError(w, r, http.StatusUnauthorized, "TOKEN_INVALID", "access token is invalid")
 			default:

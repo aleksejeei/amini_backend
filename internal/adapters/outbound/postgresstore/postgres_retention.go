@@ -31,7 +31,10 @@ func (s *Store) CleanupRetention(ctx context.Context, cfg domain.RetentionConfig
 	if _, err := s.pool.Exec(ctx, `DELETE FROM message_keys WHERE user_id IN (SELECT user_id FROM deletion_requests WHERE status='pending' AND purge_after<=$1)`, now); err != nil {
 		return fmt.Errorf("purge deleted user keys: %w", err)
 	}
-	if _, err := s.pool.Exec(ctx, `UPDATE devices SET public_key='', key_fingerprint='', updated_at=now() WHERE user_id IN (SELECT user_id FROM deletion_requests WHERE status='pending' AND purge_after<=$1)`, now); err != nil {
+	if _, err := s.pool.Exec(ctx, `DELETE FROM key_backups WHERE user_id IN (SELECT user_id FROM deletion_requests WHERE status='pending' AND purge_after<=$1)`, now); err != nil {
+		return fmt.Errorf("purge deleted user key backups: %w", err)
+	}
+	if _, err := s.pool.Exec(ctx, `UPDATE devices SET pubkey=NULL, fingerprint=NULL, updated_at=now() WHERE user_id IN (SELECT user_id FROM deletion_requests WHERE status='pending' AND purge_after<=$1)`, now); err != nil {
 		return fmt.Errorf("purge deleted user device keys: %w", err)
 	}
 	if _, err := s.pool.Exec(ctx, `UPDATE deletion_requests SET status='completed',completed_at=$1 WHERE status='pending' AND purge_after<=$1`, now); err != nil {

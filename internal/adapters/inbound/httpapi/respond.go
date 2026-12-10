@@ -40,7 +40,7 @@ func writeError(w http.ResponseWriter, r *http.Request, status int, code, messag
 }
 
 func writeValidationFailure(w http.ResponseWriter, r *http.Request, validationErr *domain.ValidationError) {
-	writeJSON(w, http.StatusUnprocessableEntity, errorResponse{Error: errorBody{
+	writeJSON(w, http.StatusBadRequest, errorResponse{Error: errorBody{
 		Code:      "VALIDATION_ERROR",
 		Message:   "request validation failed",
 		RequestID: requestIDFromContext(r.Context()),
@@ -66,5 +66,5 @@ func writeDecodeError(w http.ResponseWriter, r *http.Request, err error) {
 		writeError(w, r, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "request body is too large")
 		return
 	}
-	writeError(w, r, http.StatusBadRequest, "BAD_REQUEST", "request body must be valid JSON")
+	writeValidationFailure(w, r, domain.NewValidationError("body", "must contain exactly one valid JSON document"))
 }

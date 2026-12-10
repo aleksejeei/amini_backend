@@ -24,10 +24,8 @@ type registerRequest struct {
 }
 
 type loginDeviceRequest struct {
-	DeviceID     string `json:"device_id"`
-	Name         string `json:"name"`
-	PublicKey    string `json:"public_key"`
-	KeyAlgorithm string `json:"key_algorithm"`
+	DeviceID string `json:"device_id"`
+	Name     string `json:"name"`
 }
 
 type loginRequest struct {
@@ -39,15 +37,6 @@ type loginRequest struct {
 type changePasswordRequest struct {
 	CurrentPassword string `json:"current_password"`
 	NewPassword     string `json:"new_password"`
-}
-
-type authResponse struct {
-	AccessToken string         `json:"access_token"`
-	TokenType   string         `json:"token_type"`
-	ExpiresAt   time.Time      `json:"expires_at"`
-	ExpiresIn   int64          `json:"expires_in"`
-	User        userResponse   `json:"user"`
-	Device      deviceResponse `json:"device"`
 }
 
 func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
@@ -90,14 +79,18 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case writeValidationError(w, r, err):
 		case errors.Is(err, domain.ErrDuplicateUsername):
-			writeError(w, r, http.StatusConflict, "CONFLICT", "username is already registered")
+			writeError(w, r, http.StatusConflict, "USERNAME_TAKEN", "username is already registered")
 		default:
 			writeInternalError(w, r, s.logger, "register user", err)
 		}
 		return
 	}
 
-	writeJSON(w, http.StatusCreated, map[string]any{"user": toUserResponse(user)})
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"id":         user.ID,
+		"username":   user.Username,
+		"created_at": unixMillisHTTP(user.CreatedAt),
+	})
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
@@ -115,28 +108,34 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		Username: request.Username,
 		Password: request.Password,
 		Device: application.LoginDeviceInput{
-			DeviceID:     request.Device.DeviceID,
-			Name:         request.Device.Name,
-			PublicKey:    request.Device.PublicKey,
-			KeyAlgorithm: request.Device.KeyAlgorithm,
+			DeviceID: request.Device.DeviceID,
+			Name:     request.Device.Name,
 		},
 		Security: securityContext(r, s.config.TrustProxyHeaders),
 	})
 	if err != nil {
-		if s.writeAuthFlowError(w, r, err, "login user") {
-			return
-		}
+		s.writeAuthFlowError(w, r, err, "login user")
 		return
 	}
 
-	s.setRefreshCookie(w, result.RefreshToken, result.Session.IdleExpiresAt)
-	writeJSON(w, http.StatusOK, toAuthResponse(result))
+	s.setRefreshCookie(w, result.RefreshToken, result.RefreshExpiresAt)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"access_token": result.AccessToken.Token,
+		"token_type":   result.AccessToken.TokenType,
+		"expires_in":   expiresInSeconds(result.AccessToken.ExpiresAt),
+		"device_id":    result.Device.ID,
+		"user": map[string]any{
+			"id":         result.User.ID,
+			"username":   result.User.Username,
+			"created_at": unixMillisHTTP(result.User.CreatedAt),
+		},
+	})
 }
 
 func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	cookie, err := r.Cookie(refreshCookieName)
 	if err != nil || cookie.Value == "" {
-		writeError(w, r, http.StatusUnauthorized, "TOKEN_INVALID", "refresh token cookie is required")
+		writeError(w, r, http.StatusUnauthorized, "TOKEN_MISSING", "refresh token cookie is required")
 		return
 	}
 
@@ -146,14 +145,16 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		s.clearRefreshCookie(w)
-		if s.writeAuthFlowError(w, r, err, "refresh session") {
-			return
-		}
+		s.writeAuthFlowError(w, r, err, "refresh session")
 		return
 	}
 
-	s.setRefreshCookie(w, result.RefreshToken, result.Session.IdleExpiresAt)
-	writeJSON(w, http.StatusOK, toAuthResponse(result))
+	s.setRefreshCookie(w, result.RefreshToken, result.RefreshExpiresAt)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"access_token": result.AccessToken.Token,
+		"token_type":   result.AccessToken.TokenType,
+		"expires_in":   expiresInSeconds(result.AccessToken.ExpiresAt),
+	})
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
@@ -184,7 +185,7 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case writeValidationError(w, r, err):
 		case errors.Is(err, domain.ErrInvalidCredentials):
-			writeError(w, r, http.StatusUnauthorized, "AUTH_INVALID_CREDENTIALS", "current password is incorrect")
+			writeError(w, r, http.StatusUnauthorized, "INVALID_CREDENTIALS", "current password is incorrect")
 		default:
 			writeInternalError(w, r, s.logger, "change password", err)
 		}
@@ -194,7 +195,7 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	writeNoContent(w)
 }
 
-func (s *Server) writeAuthFlowError(w http.ResponseWriter, r *http.Request, err error, operation string) bool {
+func (s *Server) writeAuthFlowError(w http.ResponseWriter, r *http.Request, err error, operation string) {
 	var rateLimited *domain.RateLimitedError
 	switch {
 	case writeValidationError(w, r, err):
@@ -209,23 +210,24 @@ func (s *Server) writeAuthFlowError(w http.ResponseWriter, r *http.Request, err 
 		if s.config.Metrics != nil {
 			s.config.Metrics.AuthFailure()
 		}
-		writeError(w, r, http.StatusUnauthorized, "AUTH_INVALID_CREDENTIALS", "username or password is incorrect")
-	case errors.Is(err, domain.ErrUserInactive):
-		writeError(w, r, http.StatusForbidden, "ACCESS_DENIED", "user is not active")
+		writeError(w, r, http.StatusUnauthorized, "INVALID_CREDENTIALS", "username or password is incorrect")
+	case errors.Is(err, domain.ErrAccountBlocked), errors.Is(err, domain.ErrUserInactive):
+		writeError(w, r, http.StatusForbidden, "ACCOUNT_BLOCKED", "account is blocked or deleted")
 	case errors.Is(err, domain.ErrRefreshTokenReused):
 		writeError(w, r, http.StatusUnauthorized, "TOKEN_REUSED", "refresh token was already used")
+	case errors.Is(err, domain.ErrRefreshTokenExpired):
+		writeError(w, r, http.StatusUnauthorized, "REFRESH_EXPIRED", "refresh token is expired or revoked")
 	case errors.Is(err, domain.ErrTokenExpired):
 		writeError(w, r, http.StatusUnauthorized, "TOKEN_EXPIRED", "token or session is expired")
-	case errors.Is(err, domain.ErrInvalidToken):
+	case errors.Is(err, domain.ErrDeviceRevoked), errors.Is(err, domain.ErrInvalidToken):
 		writeError(w, r, http.StatusUnauthorized, "TOKEN_INVALID", "token is invalid")
 	case errors.Is(err, domain.ErrDeviceNotFound):
-		writeError(w, r, http.StatusUnauthorized, "AUTH_INVALID_CREDENTIALS", "username, password or device is invalid")
+		writeError(w, r, http.StatusUnauthorized, "INVALID_CREDENTIALS", "username, password or device is invalid")
 	case errors.Is(err, domain.ErrDeviceLimitExceeded):
-		writeError(w, r, http.StatusConflict, "CONFLICT", "active device limit exceeded")
+		writeError(w, r, http.StatusConflict, "DEVICE_LIMIT_EXCEEDED", "active device limit exceeded")
 	default:
 		writeInternalError(w, r, s.logger, operation, err)
 	}
-	return true
 }
 
 func retryAfterSeconds(duration time.Duration) int {
@@ -233,6 +235,18 @@ func retryAfterSeconds(duration time.Duration) int {
 		return 1
 	}
 	return int((duration + time.Second - time.Nanosecond) / time.Second)
+}
+
+func expiresInSeconds(expiresAt time.Time) int64 {
+	expiresIn := int64(time.Until(expiresAt).Seconds())
+	if expiresIn < 0 {
+		return 0
+	}
+	return expiresIn
+}
+
+func unixMillisHTTP(value time.Time) int64 {
+	return value.UnixNano() / int64(time.Millisecond)
 }
 
 func (s *Server) setRefreshCookie(w http.ResponseWriter, token string, expiresAt time.Time) {
@@ -258,19 +272,4 @@ func (s *Server) clearRefreshCookie(w http.ResponseWriter) {
 		Secure:   s.config.CookieSecure,
 		SameSite: http.SameSiteStrictMode,
 	})
-}
-
-func toAuthResponse(result application.AuthResult) authResponse {
-	expiresIn := int64(time.Until(result.AccessToken.ExpiresAt).Seconds())
-	if expiresIn < 0 {
-		expiresIn = 0
-	}
-	return authResponse{
-		AccessToken: result.AccessToken.Token,
-		TokenType:   result.AccessToken.TokenType,
-		ExpiresAt:   result.AccessToken.ExpiresAt,
-		ExpiresIn:   expiresIn,
-		User:        toUserResponse(result.User),
-		Device:      toDeviceResponse(result.Device),
-	}
 }

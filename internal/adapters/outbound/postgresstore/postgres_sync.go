@@ -3,7 +3,6 @@ package postgresstore
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"time"
 
@@ -14,11 +13,7 @@ import (
 
 func (s *Store) GetLastSyncSeq(ctx context.Context, deviceID string) (int64, error) {
 	var seq int64
-	err := s.pool.QueryRow(ctx, `SELECT last_seq FROM device_sync_counters WHERE device_id = $1`, deviceID).Scan(&seq)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return 0, nil
-		}
+	if err := s.pool.QueryRow(ctx, `SELECT COALESCE(max(seq), 0) FROM device_events WHERE device_id = $1::uuid`, deviceID).Scan(&seq); err != nil {
 		return 0, fmt.Errorf("get device sync sequence: %w", err)
 	}
 	return seq, nil
@@ -27,17 +22,15 @@ func (s *Store) GetLastSyncSeq(ctx context.Context, deviceID string) (int64, err
 var _ domain.SyncRepository = (*Store)(nil)
 
 func appendDeviceEventTx(ctx context.Context, tx pgx.Tx, deviceID, eventType string, payload json.RawMessage, at time.Time) (int64, error) {
-	if _, err := tx.Exec(ctx, `INSERT INTO device_sync_counters(device_id) VALUES($1) ON CONFLICT(device_id) DO NOTHING`, deviceID); err != nil {
-		return 0, fmt.Errorf("ensure sync counter: %w", err)
-	}
-	var seq int64
-	if err := tx.QueryRow(ctx, `UPDATE device_sync_counters SET last_seq=last_seq+1 WHERE device_id=$1 RETURNING last_seq`, deviceID).Scan(&seq); err != nil {
-		return 0, fmt.Errorf("allocate sync sequence: %w", err)
-	}
 	if payload == nil {
 		payload = json.RawMessage(`{}`)
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO device_events(device_id,sync_seq,event_type,payload,created_at) VALUES($1,$2,$3,$4::jsonb,$5)`, deviceID, seq, eventType, string(payload), at); err != nil {
+	var seq int64
+	if err := tx.QueryRow(ctx, `
+		INSERT INTO device_events(device_id,seq,event_type,payload,created_at)
+		VALUES($1::uuid,nextval('app_seq'),$2,$3::jsonb,$4)
+		RETURNING seq
+	`, deviceID, eventType, string(payload), at).Scan(&seq); err != nil {
 		return 0, fmt.Errorf("append device event: %w", err)
 	}
 	return seq, nil
@@ -60,7 +53,13 @@ func (s *Store) AppendDeviceEvent(ctx context.Context, deviceID, eventType strin
 }
 
 func (s *Store) ListDeviceEvents(ctx context.Context, deviceID string, sinceSeq int64, limit int) ([]domain.SyncEvent, error) {
-	rows, err := s.pool.Query(ctx, `SELECT device_id,sync_seq,event_type,payload,created_at FROM device_events WHERE device_id=$1 AND sync_seq>$2 ORDER BY sync_seq LIMIT $3`, deviceID, sinceSeq, limit)
+	rows, err := s.pool.Query(ctx, `
+		SELECT device_id::text,seq,event_type,payload,created_at
+		FROM device_events
+		WHERE device_id=$1::uuid AND seq>$2
+		ORDER BY seq
+		LIMIT $3
+	`, deviceID, sinceSeq, limit)
 	if err != nil {
 		return nil, fmt.Errorf("list device events: %w", err)
 	}
@@ -69,7 +68,7 @@ func (s *Store) ListDeviceEvents(ctx context.Context, deviceID string, sinceSeq 
 	for rows.Next() {
 		var item domain.SyncEvent
 		var payload []byte
-		if err := rows.Scan(&item.DeviceID, &item.SyncSeq, &item.EventType, &payload, &item.CreatedAt); err != nil {
+		if err := rows.Scan(&item.DeviceID, &item.Seq, &item.EventType, &payload, &item.CreatedAt); err != nil {
 			return nil, err
 		}
 		item.Payload = json.RawMessage(payload)

@@ -2,18 +2,23 @@ package httpapi
 
 import (
 	"encoding/base64"
-	"strconv"
 	"testing"
+
+	"github.com/google/uuid"
 )
 
-func TestParseHistoryCursor(t *testing.T) {
-	cursor := base64.RawURLEncoding.EncodeToString([]byte(strconv.FormatInt(42, 10)))
-	parsed, err := parseHistoryCursor(cursor)
-	if err != nil || parsed != 42 {
-		t.Fatalf("valid cursor parsed=%d err=%v", parsed, err)
+func TestParseBeforeCursor(t *testing.T) {
+	messageID := uuid.NewString()
+	cursor := base64.RawURLEncoding.EncodeToString([]byte("42:" + messageID))
+	at, id, err := parseBeforeCursor(cursor)
+	if err != nil || id != messageID || at.UnixMilli() != 42 {
+		t.Fatalf("valid cursor at=%v id=%q err=%v", at, id, err)
 	}
-	for _, invalid := range []string{"not-base64", base64.RawURLEncoding.EncodeToString([]byte("-1")), base64.RawURLEncoding.EncodeToString([]byte("abc"))} {
-		if _, err := parseHistoryCursor(invalid); err == nil {
+	if _, id, err := parseBeforeCursor("42"); err != nil || id == "" {
+		t.Fatalf("numeric before cursor must be accepted: id=%q err=%v", id, err)
+	}
+	for _, invalid := range []string{"not-base64", base64.RawURLEncoding.EncodeToString([]byte("-1:" + messageID)), base64.RawURLEncoding.EncodeToString([]byte("abc"))} {
+		if _, _, err := parseBeforeCursor(invalid); err == nil {
 			t.Fatalf("invalid cursor %q accepted", invalid)
 		}
 	}

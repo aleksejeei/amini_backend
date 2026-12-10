@@ -13,19 +13,18 @@ type DeviceService struct {
 	users     domain.UserRepository
 	audit     *AuditService
 	publisher domain.RealtimePublisher
+	events    *SyncEventService
 }
 
-type RotateDeviceKeyInput struct {
-	UserID       string
-	DeviceID     string
-	Name         string
-	PublicKey    string
-	KeyAlgorithm string
-	Security     domain.SecurityContext
+type RegisterDeviceKeyInput struct {
+	UserID    string
+	DeviceID  string
+	PublicKey string
+	Security  domain.SecurityContext
 }
 
-func NewDeviceService(devices domain.DeviceRepository, users domain.UserRepository, audit *AuditService, publisher ...domain.RealtimePublisher) *DeviceService {
-	service := &DeviceService{devices: devices, users: users, audit: audit}
+func NewDeviceService(devices domain.DeviceRepository, users domain.UserRepository, audit *AuditService, events *SyncEventService, publisher ...domain.RealtimePublisher) *DeviceService {
+	service := &DeviceService{devices: devices, users: users, audit: audit, events: events}
 	if len(publisher) > 0 {
 		service.publisher = publisher[0]
 	}
@@ -47,43 +46,72 @@ func (s *DeviceService) ListActiveKeys(ctx context.Context, userID string) ([]do
 	if user.Status != domain.UserStatusActive {
 		return nil, domain.ErrUserNotFound
 	}
-	return s.devices.ListActiveDevicesByUser(ctx, userID)
+	devices, err := s.devices.ListActiveDevicesByUser(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	withKeys := make([]domain.Device, 0, len(devices))
+	for _, device := range devices {
+		if device.HasKey() {
+			withKeys = append(withKeys, device)
+		}
+	}
+	return withKeys, nil
 }
 
-func (s *DeviceService) RotateCurrentDeviceKey(ctx context.Context, input RotateDeviceKeyInput) (domain.Device, error) {
+func (s *DeviceService) RegisterDeviceKey(ctx context.Context, input RegisterDeviceKeyInput) (domain.Device, error) {
 	if input.UserID == "" || input.DeviceID == "" {
 		return domain.Device{}, domain.ErrInvalidToken
 	}
-	name := strings.TrimSpace(input.Name)
 	publicKey := strings.TrimSpace(input.PublicKey)
-	algorithm := strings.TrimSpace(input.KeyAlgorithm)
-
-	violations := make([]domain.FieldViolation, 0, 2)
-	if name != "" {
-		if err := validateDeviceName(name); err != nil {
-			if validationErr, ok := err.(*domain.ValidationError); ok {
-				violations = append(violations, validationErr.Violations...)
-			}
-		}
-	}
-	fingerprint, err := validateRSAPublicKey(publicKey, algorithm)
-	if err != nil {
-		if validationErr, ok := err.(*domain.ValidationError); ok {
-			violations = append(violations, validationErr.Violations...)
-		} else {
-			return domain.Device{}, err
-		}
-	}
-	if len(violations) > 0 {
-		return domain.Device{}, domain.NewValidationErrors(violations)
-	}
-
-	device, err := s.devices.RotateDeviceKey(ctx, input.UserID, input.DeviceID, name, publicKey, algorithm, fingerprint)
+	fingerprint, err := validateRSAPublicKey(publicKey)
 	if err != nil {
 		return domain.Device{}, err
 	}
-	s.recordDeviceAudit(ctx, input.Security, input.UserID, input.DeviceID, "device.key_rotated", device.ID, AuditResultSuccess, nil)
-	s.publishDeviceEvent(ctx, input.UserID, "key_changed", map[string]any{"device_id": device.ID, "fingerprint": device.KeyFingerprint, "algorithm": device.KeyAlgorithm})
+
+	hadKey := false
+	existingDevices, listErr := s.devices.ListDevicesByUser(ctx, input.UserID)
+	if listErr == nil {
+		for _, existing := range existingDevices {
+			if existing.ID == input.DeviceID {
+				hadKey = existing.HasKey()
+				break
+			}
+		}
+	}
+
+	device, err := s.devices.RegisterDeviceKey(ctx, input.UserID, input.DeviceID, publicKey, fingerprint)
+	if err != nil {
+		return domain.Device{}, err
+	}
+	eventType := "device.key_registered"
+	changeType := "key_registered"
+	if hadKey {
+		eventType = "device.key_rotated"
+		changeType = "key_changed"
+	}
+	s.recordDeviceAudit(ctx, input.Security, input.UserID, input.DeviceID, eventType, device.ID, AuditResultSuccess, nil)
+	s.publishDeviceEvent(ctx, input.UserID, map[string]any{
+		"event":       changeType,
+		"device_id":   device.ID,
+		"fingerprint": device.Fingerprint,
+	})
+	return device, nil
+}
+
+func (s *DeviceService) RenameDevice(ctx context.Context, userID, deviceID, name string, securityContext domain.SecurityContext) (domain.Device, error) {
+	name = strings.TrimSpace(name)
+	if err := validateUUID(deviceID, "device_id"); err != nil {
+		return domain.Device{}, err
+	}
+	if err := validateDeviceName(name); err != nil {
+		return domain.Device{}, err
+	}
+	device, err := s.devices.RenameDevice(ctx, userID, deviceID, name)
+	if err != nil {
+		return domain.Device{}, err
+	}
+	s.recordDeviceAudit(ctx, securityContext, userID, deviceID, "device.renamed", deviceID, AuditResultSuccess, nil)
 	return device, nil
 }
 
@@ -96,23 +124,31 @@ func (s *DeviceService) RevokeDevice(ctx context.Context, userID, deviceID strin
 		return err
 	}
 	s.recordDeviceAudit(ctx, securityContext, userID, deviceID, "device.revoked", deviceID, AuditResultSuccess, nil)
-	s.publishDeviceEvent(ctx, userID, "device_revoked", map[string]any{"device_id": deviceID})
+	s.publishDeviceEvent(ctx, userID, map[string]any{"event": "device_revoked", "device_id": deviceID})
 	if s.publisher != nil {
 		s.publisher.DisconnectDevice(deviceID, "device revoked")
 	}
 	return nil
 }
 
-func (s *DeviceService) publishDeviceEvent(ctx context.Context, userID, eventType string, payload map[string]any) {
-	if s.publisher == nil {
-		return
-	}
+func (s *DeviceService) publishDeviceEvent(ctx context.Context, userID string, payload map[string]any) {
 	devices, err := s.devices.ListActiveDevicesByUser(ctx, userID)
 	if err != nil {
 		return
 	}
+	deviceIDs := make([]string, 0, len(devices))
 	for _, device := range devices {
-		s.publisher.PublishToDevice(device.ID, domain.RealtimeEvent{Type: eventType, Payload: payload})
+		deviceIDs = append(deviceIDs, device.ID)
+	}
+	if s.events != nil {
+		_ = s.events.PublishToDevices(ctx, deviceIDs, "device_event", payload)
+		return
+	}
+	if s.publisher == nil {
+		return
+	}
+	for _, deviceID := range deviceIDs {
+		s.publisher.PublishToDevice(deviceID, domain.RealtimeEvent{Type: "device_event", Payload: payload})
 	}
 }
 

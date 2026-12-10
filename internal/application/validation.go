@@ -8,7 +8,7 @@ import (
 	"encoding/hex"
 	"regexp"
 	"strings"
-	"unicode"
+	"time"
 	"unicode/utf8"
 
 	"amini/internal/domain"
@@ -17,6 +17,11 @@ import (
 )
 
 var usernamePattern = regexp.MustCompile(`^[a-zA-Z0-9_.-]{3,50}$`)
+var directChatIDPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+func unixMillis(value time.Time) int64 {
+	return value.UnixNano() / int64(time.Millisecond)
+}
 
 func normalizeUsername(username string) string {
 	return strings.ToLower(strings.TrimSpace(username))
@@ -42,36 +47,13 @@ func validateUsername(username string) error {
 }
 
 func validatePassword(password, username string, configuredDenylist []string) error {
-	violations := make([]domain.FieldViolation, 0, 4)
+	violations := make([]domain.FieldViolation, 0, 3)
 	length := utf8.RuneCountInString(password)
-	if length < 12 {
-		violations = append(violations, domain.FieldViolation{Field: "password", Reason: "must contain at least 12 characters"})
+	if length < 10 {
+		violations = append(violations, domain.FieldViolation{Field: "password", Reason: "must contain at least 10 characters"})
 	}
-	if length > 128 {
-		violations = append(violations, domain.FieldViolation{Field: "password", Reason: "must contain at most 128 characters"})
-	}
-
-	var lower, upper, digit, special bool
-	for _, r := range password {
-		switch {
-		case unicode.IsLower(r):
-			lower = true
-		case unicode.IsUpper(r):
-			upper = true
-		case unicode.IsDigit(r):
-			digit = true
-		case unicode.IsPunct(r) || unicode.IsSymbol(r):
-			special = true
-		}
-	}
-	categories := 0
-	for _, present := range []bool{lower, upper, digit, special} {
-		if present {
-			categories++
-		}
-	}
-	if categories < 3 {
-		violations = append(violations, domain.FieldViolation{Field: "password", Reason: "must contain at least 3 of 4 categories: lowercase letters, uppercase letters, digits, special characters"})
+	if length > 64 {
+		violations = append(violations, domain.FieldViolation{Field: "password", Reason: "must contain at most 64 characters"})
 	}
 	if username != "" && strings.EqualFold(password, username) {
 		violations = append(violations, domain.FieldViolation{Field: "password", Reason: "must not match username"})
@@ -91,9 +73,9 @@ func validatePassword(password, username string, configuredDenylist []string) er
 func isCommonPassword(password string, configuredDenylist []string) bool {
 	normalized := strings.ToLower(password)
 	defaults := []string{
-		"password123", "password1234", "qwerty123456", "qwerty12345",
-		"123456789012", "123456789abc", "adminadmin12", "changeme1234",
-		"letmein12345", "iloveyou1234", "welcome12345", "111111111111",
+		"password", "password1", "password123", "qwerty1234", "qwerty12345",
+		"1234567890", "123456789abc", "adminadmin", "changeme123", "letmein1234",
+		"iloveyou123", "welcome123", "1111111111",
 	}
 	for _, item := range defaults {
 		if normalized == item {
@@ -155,6 +137,13 @@ func validateUUID(value, field string) error {
 	return nil
 }
 
+func validateChatID(value string) error {
+	if validateUUID(value, "chat_id") == nil || directChatIDPattern.MatchString(value) {
+		return nil
+	}
+	return domain.NewValidationError("chat_id", "must be a group UUID or deterministic direct chat id")
+}
+
 func validateDeviceName(name string) error {
 	name = strings.TrimSpace(name)
 	if name == "" {
@@ -166,34 +155,51 @@ func validateDeviceName(name string) error {
 	return nil
 }
 
-func validateRSAPublicKey(publicKey, algorithm string) (fingerprint string, err error) {
+func validateRSAPublicKey(publicKey string) (fingerprint string, err error) {
 	if strings.TrimSpace(publicKey) == "" {
-		return "", domain.NewValidationError("device.public_key", "is required")
-	}
-	if strings.TrimSpace(algorithm) == "" {
-		return "", domain.NewValidationError("device.key_algorithm", "is required")
-	}
-	if algorithm != "RSA-OAEP-SHA-256" {
-		return "", domain.NewValidationError("device.key_algorithm", "must be RSA-OAEP-SHA-256")
+		return "", domain.NewValidationError("pubkey", "is required")
 	}
 	if len(publicKey) > 8192 {
-		return "", domain.NewValidationError("device.public_key", "is too long")
+		return "", domain.NewValidationError("pubkey", "is too long")
 	}
 	der, decodeErr := base64.StdEncoding.DecodeString(strings.TrimSpace(publicKey))
 	if decodeErr != nil {
-		return "", domain.NewValidationError("device.public_key", "must be base64-encoded SPKI")
+		return "", domain.NewValidationError("pubkey", "must be base64-encoded SPKI")
 	}
 	parsed, parseErr := x509.ParsePKIXPublicKey(der)
 	if parseErr != nil {
-		return "", domain.NewValidationError("device.public_key", "must be a valid SPKI public key")
+		return "", domain.NewValidationError("pubkey", "must be a valid SPKI public key")
 	}
 	rsaKey, ok := parsed.(*rsa.PublicKey)
 	if !ok {
-		return "", domain.NewValidationError("device.public_key", "must contain an RSA public key")
+		return "", domain.NewValidationError("pubkey", "must contain an RSA public key")
 	}
-	if rsaKey.N.BitLen() < 2048 {
-		return "", domain.NewValidationError("device.public_key", "RSA key must be at least 2048 bits")
+	bitLength := rsaKey.N.BitLen()
+	if bitLength != 2048 && bitLength != 3072 {
+		return "", domain.NewValidationError("pubkey", "RSA key must be 2048 or 3072 bits")
 	}
 	sum := sha256.Sum256(der)
 	return hex.EncodeToString(sum[:]), nil
+}
+
+func validateBase64Field(value, field string, maxDecodedBytes int) error {
+	if strings.TrimSpace(value) == "" {
+		return domain.NewValidationError(field, "is required")
+	}
+	decoded, err := base64.StdEncoding.DecodeString(value)
+	if err != nil {
+		return domain.NewValidationError(field, "must be canonical base64")
+	}
+	if maxDecodedBytes > 0 && len(decoded) > maxDecodedBytes {
+		return domain.NewValidationError(field, "decoded size is too large")
+	}
+	return nil
+}
+
+func validateIV(value string) error {
+	decoded, err := base64.StdEncoding.DecodeString(value)
+	if err != nil || len(decoded) != 12 {
+		return domain.NewValidationError("iv", "must be base64-encoded 96-bit nonce")
+	}
+	return nil
 }

@@ -13,13 +13,15 @@ import (
 	"github.com/google/uuid"
 )
 
-const maxEncryptedEnvelopeBytes = 16 * 1024
+const maxEncryptedMessageBytes = 16 * 1024
 
 type MessageService struct {
 	chats     domain.ChatRepository
 	messages  domain.MessageRepository
 	devices   domain.DeviceRepository
 	publisher domain.RealtimePublisher
+	events    *SyncEventService
+	push      *PushService
 }
 
 type SendMessageInput struct {
@@ -30,7 +32,7 @@ type SendMessageInput struct {
 	ToUserID     string
 	ClientMsgID  string
 	Type         string
-	Ciphertext   string
+	Data         string
 	IV           string
 	Keys         []domain.MessageKeyInput
 	Mentions     []string
@@ -45,8 +47,12 @@ type SendMessageResult struct {
 	Duplicate bool
 }
 
-func NewMessageService(chats domain.ChatRepository, messages domain.MessageRepository, devices domain.DeviceRepository, publisher domain.RealtimePublisher) *MessageService {
-	return &MessageService{chats: chats, messages: messages, devices: devices, publisher: publisher}
+func NewMessageService(chats domain.ChatRepository, messages domain.MessageRepository, devices domain.DeviceRepository, events *SyncEventService, publisher domain.RealtimePublisher, push ...*PushService) *MessageService {
+	service := &MessageService{chats: chats, messages: messages, devices: devices, events: events, publisher: publisher}
+	if len(push) > 0 {
+		service.push = push[0]
+	}
+	return service
 }
 
 func (s *MessageService) SendMessage(ctx context.Context, input SendMessageInput) (SendMessageResult, error) {
@@ -56,14 +62,13 @@ func (s *MessageService) SendMessage(ctx context.Context, input SendMessageInput
 	}
 	for index := range input.Keys {
 		input.Keys[index].DeviceID = strings.TrimSpace(input.Keys[index].DeviceID)
-		input.Keys[index].WrappedKey = strings.TrimSpace(input.Keys[index].WrappedKey)
-		input.Keys[index].Algorithm = strings.TrimSpace(input.Keys[index].Algorithm)
+		input.Keys[index].Key = strings.TrimSpace(input.Keys[index].Key)
 	}
 	sort.Slice(input.Keys, func(i, j int) bool { return input.Keys[i].DeviceID < input.Keys[j].DeviceID })
 	var chat domain.ChatWithMembers
 	var err error
 	if chatID != "" {
-		if err := validateUUID(chatID, "chat_id"); err != nil {
+		if err := validateChatID(chatID); err != nil {
 			return SendMessageResult{}, err
 		}
 		chat, err = s.chats.GetChatForUser(ctx, chatID, input.UserID)
@@ -79,6 +84,9 @@ func (s *MessageService) SendMessage(ctx context.Context, input SendMessageInput
 	if err != nil {
 		return SendMessageResult{}, err
 	}
+	if decoded, decodeErr := base64.StdEncoding.DecodeString(strings.TrimSpace(input.Data)); decodeErr == nil && len(decoded) > maxEncryptedMessageBytes {
+		return SendMessageResult{}, domain.ErrMessageTooLong
+	}
 	violations := validateEncryptedMessageInput(input)
 	if len(violations) > 0 {
 		return SendMessageResult{}, domain.NewValidationErrors(violations)
@@ -86,14 +94,23 @@ func (s *MessageService) SendMessage(ctx context.Context, input SendMessageInput
 
 	participantIDs := make([]string, 0, len(chat.Members))
 	requiredDevices := make(map[string]bool)
+	memberIDs := make(map[string]bool, len(chat.Members))
 	for _, member := range chat.Members {
 		participantIDs = append(participantIDs, member.UserID)
+		memberIDs[member.UserID] = true
 		activeDevices, err := s.devices.ListActiveDevicesByUser(ctx, member.UserID)
 		if err != nil {
 			return SendMessageResult{}, err
 		}
 		for _, device := range activeDevices {
-			requiredDevices[device.ID] = true
+			if device.HasKey() {
+				requiredDevices[device.ID] = true
+			}
+		}
+	}
+	for _, mention := range input.Mentions {
+		if !memberIDs[mention] {
+			return SendMessageResult{}, domain.NewValidationError("mentions", "must reference active chat members")
 		}
 	}
 	if !requiredDevices[input.DeviceID] {
@@ -113,7 +130,7 @@ func (s *MessageService) SendMessage(ctx context.Context, input SendMessageInput
 	}
 	record := domain.NewMessageRecord{
 		ID: uuid.NewString(), ChatID: chat.Chat.ID, SenderID: input.UserID, SenderDeviceID: input.DeviceID,
-		ClientMsgID: strings.TrimSpace(input.ClientMsgID), Type: "text", Ciphertext: strings.TrimSpace(input.Ciphertext),
+		ClientMsgID: strings.TrimSpace(input.ClientMsgID), Type: input.Type, Data: strings.TrimSpace(input.Data),
 		IV: strings.TrimSpace(input.IV), Mentions: mentionsJSON, CreatedAt: time.Now().UTC(), Keys: input.Keys,
 		ParticipantIDs: participantIDs,
 	}
@@ -126,8 +143,11 @@ func (s *MessageService) SendMessage(ctx context.Context, input SendMessageInput
 	result := SendMessageResult{Stored: stored, Chat: chat, Duplicate: duplicate}
 	if !duplicate {
 		events := buildMessageDeviceEvents(stored, input.UserID, input.DeviceID)
-		s.publishLiveEvents(events)
-		s.publishUnreadUpdates(savedMessagePayload(stored, ""), input.UserID, stored.Keys)
+		PublishLiveEvents(s.publisher, events)
+		s.publishUnreadUpdates(ctx, stored, input.UserID)
+		if s.push != nil {
+			s.push.NotifyNewMessage(ctx, stored, chat.Members)
+		}
 	}
 	return result, nil
 }
@@ -139,18 +159,19 @@ func validateEncryptedMessageInput(input SendMessageInput) []domain.FieldViolati
 			violations = append(violations, validationErr.Violations...)
 		}
 	}
-	if input.Type != "text" {
-		violations = append(violations, domain.FieldViolation{Field: "type", Reason: "must be text"})
+	if input.Type != "text" && input.Type != "file" {
+		violations = append(violations, domain.FieldViolation{Field: "type", Reason: "must be text or file"})
 	}
-	ciphertext, err := base64.StdEncoding.DecodeString(strings.TrimSpace(input.Ciphertext))
-	if err != nil || len(ciphertext) < 16 {
-		violations = append(violations, domain.FieldViolation{Field: "ciphertext", Reason: "must be valid base64 AES-GCM ciphertext"})
+	if err := validateBase64Field(strings.TrimSpace(input.Data), "data", maxEncryptedMessageBytes); err != nil {
+		if validationErr, ok := err.(*domain.ValidationError); ok {
+			violations = append(violations, validationErr.Violations...)
+		}
 	}
-	iv, err := base64.StdEncoding.DecodeString(strings.TrimSpace(input.IV))
-	if err != nil || len(iv) != 12 {
-		violations = append(violations, domain.FieldViolation{Field: "iv", Reason: "must be base64-encoded 96-bit IV"})
+	if err := validateIV(strings.TrimSpace(input.IV)); err != nil {
+		if validationErr, ok := err.(*domain.ValidationError); ok {
+			violations = append(violations, validationErr.Violations...)
+		}
 	}
-	envelopeSize := len(input.Ciphertext) + len(input.IV)
 	seenKeys := make(map[string]bool)
 	for _, key := range input.Keys {
 		if err := validateUUID(strings.TrimSpace(key.DeviceID), "keys.device_id"); err != nil {
@@ -160,17 +181,10 @@ func validateEncryptedMessageInput(input SendMessageInput) []domain.FieldViolati
 			violations = append(violations, domain.FieldViolation{Field: "keys", Reason: "must not contain duplicate devices"})
 		}
 		seenKeys[key.DeviceID] = true
-		if key.Algorithm != "RSA-OAEP-SHA-256" {
-			violations = append(violations, domain.FieldViolation{Field: "keys.algorithm", Reason: "must be RSA-OAEP-SHA-256"})
+		wrapped, err := base64.StdEncoding.DecodeString(strings.TrimSpace(key.Key))
+		if err != nil || len(wrapped) < 256 || len(wrapped) > 512 {
+			violations = append(violations, domain.FieldViolation{Field: "keys.key", Reason: "must be base64 RSA-OAEP wrapped key"})
 		}
-		wrapped, err := base64.StdEncoding.DecodeString(strings.TrimSpace(key.WrappedKey))
-		if err != nil || len(wrapped) < 256 || len(wrapped) > 1024 {
-			violations = append(violations, domain.FieldViolation{Field: "keys.wrapped_key", Reason: "must be base64 RSA-OAEP wrapped key"})
-		}
-		envelopeSize += len(key.WrappedKey)
-	}
-	if envelopeSize > maxEncryptedEnvelopeBytes {
-		violations = append(violations, domain.FieldViolation{Field: "ciphertext", Reason: "encrypted envelope must not exceed 16 KiB"})
 	}
 	for _, mention := range input.Mentions {
 		if _, err := uuid.Parse(mention); err != nil {
@@ -196,15 +210,22 @@ func exactKeyDevices(keys []domain.MessageKeyInput, required map[string]bool) bo
 
 func savedMessagePayload(stored domain.StoredMessage, deviceID string) map[string]any {
 	payload := map[string]any{
-		"id": stored.Message.ID, "chat_id": stored.Message.ChatID, "sender_id": stored.Message.SenderID,
-		"sender_device_id": stored.Message.SenderDeviceID, "client_msg_id": stored.Message.ClientMsgID,
-		"chat_seq": stored.Message.ChatSeq, "type": stored.Message.Type, "ciphertext": stored.Message.Ciphertext,
-		"iv": stored.Message.IV, "mentions": stored.Message.Mentions, "created_at": stored.Message.CreatedAt,
+		"id":               stored.Message.ID,
+		"chat_id":          stored.Message.ChatID,
+		"sender_id":        stored.Message.SenderID,
+		"sender_device_id": stored.Message.SenderDeviceID,
+		"client_msg_id":    stored.Message.ClientMsgID,
+		"seq":              stored.Message.Seq,
+		"type":             stored.Message.Type,
+		"data":             stored.Message.Data,
+		"iv":               stored.Message.IV,
+		"mentions":         stored.Message.Mentions,
+		"created_at":       unixMillis(stored.Message.CreatedAt),
 	}
 	if deviceID != "" {
 		for _, key := range stored.Keys {
 			if key.DeviceID == deviceID {
-				payload["key"] = map[string]any{"device_id": key.DeviceID, "wrapped_key": key.WrappedKey, "algorithm": key.Algorithm}
+				payload["key"] = key.Key
 			}
 		}
 	}
@@ -216,7 +237,7 @@ func buildMessageDeviceEvents(stored domain.StoredMessage, senderID, senderDevic
 	events := make([]domain.NewDeviceEventRecord, 0, len(stored.Keys)*2)
 	for _, key := range stored.Keys {
 		payload := clonePayload(basePayload)
-		payload["key"] = map[string]any{"device_id": key.DeviceID, "wrapped_key": key.WrappedKey, "algorithm": key.Algorithm}
+		payload["key"] = key.Key
 		eventType := "message"
 		if key.UserID == senderID {
 			if key.DeviceID == senderDeviceID {
@@ -228,7 +249,12 @@ func buildMessageDeviceEvents(stored domain.StoredMessage, senderID, senderDevic
 			events = append(events, domain.NewDeviceEventRecord{DeviceID: key.DeviceID, EventType: eventType, Payload: encoded})
 		}
 		if key.UserID != senderID {
-			notification := map[string]any{"chat_id": basePayload["chat_id"], "message_id": basePayload["id"], "sender_id": senderID, "priority": "normal"}
+			notification := map[string]any{
+				"chat_id":    stored.Message.ChatID,
+				"message_id": stored.Message.ID,
+				"sender_id":  senderID,
+				"priority":   "normal",
+			}
 			if encoded, err := json.Marshal(notification); err == nil {
 				events = append(events, domain.NewDeviceEventRecord{DeviceID: key.DeviceID, EventType: "notification", Payload: encoded})
 			}
@@ -237,45 +263,31 @@ func buildMessageDeviceEvents(stored domain.StoredMessage, senderID, senderDevic
 	return events
 }
 
-func (s *MessageService) publishLiveEvents(events []domain.NewDeviceEventRecord) {
-	if s.publisher == nil {
-		return
-	}
-	type livePublisher interface {
-		PublishLiveToDevice(deviceID string, event domain.RealtimeEvent)
-	}
-	for _, event := range events {
-		var payload any
-		if err := json.Unmarshal(event.Payload, &payload); err != nil {
-			payload = map[string]any{}
-		}
-		realtimeEvent := domain.RealtimeEvent{Type: event.EventType, Payload: payload}
-		if live, ok := s.publisher.(livePublisher); ok {
-			live.PublishLiveToDevice(event.DeviceID, realtimeEvent)
-		} else {
-			s.publisher.PublishToDevice(event.DeviceID, realtimeEvent)
-		}
-	}
-}
-
-func (s *MessageService) publishUnreadUpdates(basePayload map[string]any, senderID string, keys []domain.MessageKey) {
-	if s.publisher == nil {
-		return
-	}
-	_ = basePayload
+func (s *MessageService) publishUnreadUpdates(ctx context.Context, stored domain.StoredMessage, senderID string) {
 	notified := make(map[string]bool)
-	for _, key := range keys {
+	for _, key := range stored.Keys {
 		if key.UserID == senderID || notified[key.UserID] {
 			continue
 		}
 		notified[key.UserID] = true
-		count, err := s.messages.CountUnreadMessages(context.Background(), key.UserID)
+		count, err := s.messages.CountUnreadMessagesInChat(ctx, stored.Message.ChatID, key.UserID)
 		if err != nil {
 			continue
 		}
-		for _, target := range keys {
+		deviceIDs := make([]string, 0)
+		for _, target := range stored.Keys {
 			if target.UserID == key.UserID {
-				s.publisher.PublishToDevice(target.DeviceID, domain.RealtimeEvent{Type: "unread_update", Payload: map[string]any{"unread_count": count}})
+				deviceIDs = append(deviceIDs, target.DeviceID)
+			}
+		}
+		payload := map[string]any{"chat_id": stored.Message.ChatID, "count": count}
+		if s.events != nil {
+			_ = s.events.PublishToDevices(ctx, deviceIDs, "unread_update", payload)
+			continue
+		}
+		if s.publisher != nil {
+			for _, deviceID := range deviceIDs {
+				s.publisher.PublishToDevice(deviceID, domain.RealtimeEvent{Type: "unread_update", Payload: payload})
 			}
 		}
 	}
@@ -314,43 +326,93 @@ func (s *MessageService) AckDelivered(ctx context.Context, userID, deviceID, mes
 	if err != nil {
 		return err
 	}
-	s.publishStatus(item.Message.ChatID, item.Message.SenderID, map[string]any{"chat_id": item.Message.ChatID, "message_id": messageID, "chat_seq": item.Message.ChatSeq, "user_id": userID, "status": receipt.Status, "delivered_at": receipt.DeliveredAt})
+	at := time.Now().UTC()
+	if receipt.DeliveredAt != nil {
+		at = *receipt.DeliveredAt
+	}
+	s.publishStatusToUser(ctx, item.Message.SenderID, map[string]any{
+		"message_id": messageID,
+		"chat_id":    item.Message.ChatID,
+		"status":     string(receipt.Status),
+		"by":         userID,
+		"at":         unixMillis(at),
+	})
 	return nil
 }
 
-func (s *MessageService) MarkRead(ctx context.Context, userID, deviceID, chatID string, upToSeq int64) error {
-	if err := validateUUID(chatID, "chat_id"); err != nil {
+func (s *MessageService) MarkRead(ctx context.Context, userID, deviceID, chatID, upToMessageID string) error {
+	if err := validateChatID(strings.TrimSpace(chatID)); err != nil {
 		return err
 	}
-	if upToSeq < 0 {
-		return domain.NewValidationError("up_to_seq", "must be non-negative")
+	if err := validateUUID(strings.TrimSpace(upToMessageID), "up_to_message_id"); err != nil {
+		return err
+	}
+	item, err := s.messages.GetDeviceMessage(ctx, upToMessageID, userID, deviceID)
+	if err != nil {
+		return err
+	}
+	if item.Message.ChatID != chatID {
+		return domain.NewValidationError("up_to_message_id", "must belong to chat_id")
 	}
 	chat, err := s.chats.GetChatForUser(ctx, chatID, userID)
 	if err != nil {
 		return err
 	}
-	if err := s.messages.MarkChatRead(ctx, chatID, userID, upToSeq, time.Now().UTC()); err != nil {
+	now := time.Now().UTC()
+	if err := s.messages.MarkChatRead(ctx, chatID, userID, item.Message.Seq, now); err != nil {
 		return err
 	}
+	payload := map[string]any{"message_id": upToMessageID, "chat_id": chatID, "status": "read", "by": userID, "at": unixMillis(now)}
 	for _, member := range chat.Members {
 		if member.UserID != userID {
-			s.publishStatus(chatID, member.UserID, map[string]any{"chat_id": chatID, "up_to_seq": upToSeq, "user_id": userID, "status": "read"})
+			s.publishStatusToUser(ctx, member.UserID, payload)
 		}
 	}
-	_ = deviceID
+	s.publishReadUnreadUpdate(ctx, userID, chatID)
 	return nil
 }
 
-func (s *MessageService) publishStatus(chatID, senderUserID string, payload map[string]any) {
-	if s.publisher == nil {
-		return
-	}
-	devices, err := s.devices.ListActiveDevicesByUser(context.Background(), senderUserID)
+func (s *MessageService) publishReadUnreadUpdate(ctx context.Context, userID, chatID string) {
+	count, err := s.messages.CountUnreadMessagesInChat(ctx, chatID, userID)
 	if err != nil {
 		return
 	}
-	for _, device := range devices {
-		s.publisher.PublishToDevice(device.ID, domain.RealtimeEvent{Type: "status_update", Payload: payload})
+	devices, err := s.devices.ListActiveDevicesByUser(ctx, userID)
+	if err != nil {
+		return
 	}
-	_ = chatID
+	deviceIDs := make([]string, 0, len(devices))
+	for _, device := range devices {
+		deviceIDs = append(deviceIDs, device.ID)
+	}
+	payload := map[string]any{"chat_id": chatID, "count": count}
+	if s.events != nil {
+		_ = s.events.PublishToDevices(ctx, deviceIDs, "unread_update", payload)
+		return
+	}
+	if s.publisher != nil {
+		for _, deviceID := range deviceIDs {
+			s.publisher.PublishToDevice(deviceID, domain.RealtimeEvent{Type: "unread_update", Payload: payload})
+		}
+	}
+}
+
+func (s *MessageService) publishStatusToUser(ctx context.Context, userID string, payload map[string]any) {
+	devices, err := s.devices.ListActiveDevicesByUser(ctx, userID)
+	if err != nil {
+		return
+	}
+	deviceIDs := make([]string, 0, len(devices))
+	for _, device := range devices {
+		deviceIDs = append(deviceIDs, device.ID)
+	}
+	if s.events != nil {
+		_ = s.events.PublishToDevices(ctx, deviceIDs, "status_update", payload)
+		return
+	}
+	if s.publisher != nil {
+		for _, deviceID := range deviceIDs {
+			s.publisher.PublishToDevice(deviceID, domain.RealtimeEvent{Type: "status_update", Payload: payload})
+		}
+	}
 }

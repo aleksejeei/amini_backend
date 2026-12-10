@@ -6,6 +6,7 @@ import (
 
 	"amini/internal/domain"
 
+	"github.com/google/uuid"
 	gorillaws "github.com/gorilla/websocket"
 )
 
@@ -39,6 +40,7 @@ type Hub struct {
 	byDevice      map[string]map[*client]struct{}
 	userCounts    map[string]int
 	offlineTimers map[string]*time.Timer
+	messageRate   map[string][]time.Time
 	offlineDelay  time.Duration
 	metrics       connectionMetrics
 }
@@ -46,7 +48,7 @@ type Hub struct {
 func NewHub(metrics ...connectionMetrics) *Hub {
 	h := &Hub{
 		clients: make(map[*client]struct{}), byDevice: make(map[string]map[*client]struct{}),
-		userCounts: make(map[string]int), offlineTimers: make(map[string]*time.Timer), offlineDelay: 10 * time.Second,
+		userCounts: make(map[string]int), offlineTimers: make(map[string]*time.Timer), messageRate: make(map[string][]time.Time), offlineDelay: 10 * time.Second,
 	}
 	if len(metrics) > 0 {
 		h.metrics = metrics[0]
@@ -72,7 +74,7 @@ func (h *Hub) register(c *client) {
 	}
 	h.mu.Unlock()
 	if wasOffline {
-		h.broadcast(domain.RealtimeEvent{Type: "presence", Payload: map[string]any{"user_id": c.userID, "status": "online"}})
+		h.broadcast(domain.RealtimeEvent{Type: "presence", Payload: map[string]any{"user_id": c.userID, "online": true}})
 	}
 }
 
@@ -106,7 +108,7 @@ func (h *Hub) unregister(c *client) {
 			}
 			delete(h.offlineTimers, userID)
 			h.mu.Unlock()
-			h.broadcast(domain.RealtimeEvent{Type: "presence", Payload: map[string]any{"user_id": userID, "status": "offline"}})
+			h.broadcast(domain.RealtimeEvent{Type: "presence", Payload: map[string]any{"user_id": userID, "online": false}})
 		})
 	}
 	h.mu.Unlock()
@@ -119,7 +121,10 @@ func (h *Hub) PublishToDevice(deviceID string, event domain.RealtimeEvent) {
 		clients = append(clients, c)
 	}
 	h.mu.RUnlock()
-	out := outgoingEvent{Type: event.Type, Payload: event.Payload}
+	if event.ID == "" {
+		event.ID = uuid.NewString()
+	}
+	out := outgoingEvent{Type: event.Type, ID: event.ID, Payload: event.Payload}
 	for _, c := range clients {
 		c.enqueue(out)
 	}
@@ -161,10 +166,32 @@ func (h *Hub) broadcast(event domain.RealtimeEvent) {
 		clients = append(clients, c)
 	}
 	h.mu.RUnlock()
-	out := outgoingEvent{Type: event.Type, Payload: event.Payload}
+	if event.ID == "" {
+		event.ID = uuid.NewString()
+	}
+	out := outgoingEvent{Type: event.Type, ID: event.ID, Payload: event.Payload}
 	for _, c := range clients {
 		c.enqueue(out)
 	}
+}
+
+func (h *Hub) AllowMessage(userID string, limit int, window time.Duration, now time.Time) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	cutoff := now.Add(-window)
+	events := h.messageRate[userID]
+	kept := events[:0]
+	for _, eventAt := range events {
+		if eventAt.After(cutoff) {
+			kept = append(kept, eventAt)
+		}
+	}
+	if len(kept) >= limit {
+		h.messageRate[userID] = kept
+		return false
+	}
+	h.messageRate[userID] = append(kept, now)
+	return true
 }
 
 func (h *Hub) OnlineUsers() []string {

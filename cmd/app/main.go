@@ -16,8 +16,10 @@ import (
 	"amini/internal/adapters/inbound/httpapi"
 	"amini/internal/adapters/inbound/origin"
 	websocketadapter "amini/internal/adapters/inbound/websocket"
+	"amini/internal/adapters/outbound/filestorage"
 	"amini/internal/adapters/outbound/postgresstore"
 	"amini/internal/adapters/outbound/security"
+	"amini/internal/adapters/outbound/webpush"
 	"amini/internal/application"
 	"amini/internal/domain"
 	"amini/internal/infrastructure/config"
@@ -76,7 +78,7 @@ func run(ctx context.Context, logger *slog.Logger) error {
 		tokenService,
 		auditService,
 		application.AuthServiceConfig{
-			SessionIdleTTL:     cfg.SessionIdleTTL,
+			RefreshTTL:         cfg.RefreshTTL,
 			SessionAbsoluteTTL: cfg.SessionAbsoluteTTL,
 			LoginMaxAttempts:   cfg.LoginMaxAttempts,
 			LoginWindow:        cfg.LoginWindow,
@@ -102,11 +104,29 @@ func run(ctx context.Context, logger *slog.Logger) error {
 	userService := application.NewUserService(repository)
 	metricsRegistry := metrics.New()
 	realtimeHub := websocketadapter.NewHub(metricsRegistry)
-	realtimePublisher := application.NewPersistentRealtimePublisher(repository, realtimeHub)
+	realtimePublisher := realtimeHub
 	authService.SetRealtimePublisher(realtimePublisher)
-	deviceService := application.NewDeviceService(repository, repository, auditService, realtimePublisher)
-	chatService := application.NewChatService(repository, repository, auditService, repository, realtimePublisher)
-	messageService := application.NewMessageService(repository, repository, repository, realtimePublisher)
+	syncEventService := application.NewSyncEventService(repository, realtimePublisher)
+	deviceService := application.NewDeviceService(repository, repository, auditService, syncEventService, realtimePublisher)
+	chatService := application.NewChatService(repository, repository, repository, auditService, repository, syncEventService, realtimePublisher)
+
+	fileStorage, err := filestorage.NewLocalStorage(cfg.FileStorageDir)
+	if err != nil {
+		return fmt.Errorf("create file storage: %w", err)
+	}
+	fileService := application.NewFileService(repository, fileStorage, repository, cfg.FileMaxBytes, cfg.FileAllowedTypes)
+
+	var pushSender domain.PushSender
+	if cfg.PushEnabled {
+		pushSender, err = webpush.NewSender(cfg.VAPIDPublicKey, cfg.VAPIDPrivateKey, cfg.VAPIDSubject)
+		if err != nil {
+			return fmt.Errorf("configure web push: %w", err)
+		}
+	}
+	pushService := application.NewPushService(repository, pushSender)
+	pushService.Start(ctx, 2)
+	messageService := application.NewMessageService(repository, repository, repository, syncEventService, realtimePublisher, pushService)
+	keyBackupService := application.NewKeyBackupService(repository, repository, cfg.KeyBackupMaxBytes)
 	syncService := application.NewSyncService(repository)
 	privacyService := application.NewPrivacyService(repository, auditService, realtimePublisher)
 	adminService := application.NewAdminService(repository, repository, auditService, realtimePublisher)
@@ -120,6 +140,9 @@ func run(ctx context.Context, logger *slog.Logger) error {
 		chatService,
 		messageService,
 		syncService,
+		fileService,
+		pushService,
+		keyBackupService,
 		privacyService,
 		adminService,
 		auditService,
@@ -132,13 +155,14 @@ func run(ctx context.Context, logger *slog.Logger) error {
 			HTTPRateLimit:         cfg.HTTPRateLimit,
 			HTTPRateWindow:        cfg.HTTPRateWindow,
 			MaxJSONBodyBytes:      cfg.MaxJSONBodyBytes,
+			FileMaxBytes:          cfg.FileMaxBytes,
 			Metrics:               metricsRegistry,
 			MetricsAllowedCIDRs:   cfg.MetricsAllowedCIDRs,
 		},
 		logger,
 	)
-	startRetentionWorker(ctx, repository, cfg, logger)
-	websocketHandler := websocketadapter.NewHandler(authService, messageService, chatService, repository, realtimeHub, originPolicy, cfg.WSAuthTimeout, logger)
+	startRetentionWorker(ctx, repository, fileService, cfg, logger)
+	websocketHandler := websocketadapter.NewHandler(authService, messageService, chatService, deviceService, repository, realtimeHub, originPolicy, cfg.WSAuthTimeout, logger)
 	apiServer.MountWebSocket(websocketHandler)
 
 	httpServer := &http.Server{
@@ -214,12 +238,16 @@ func runAuditEventCLI(ctx context.Context, args []string, logger *slog.Logger) e
 	return nil
 }
 
-func startRetentionWorker(ctx context.Context, repository domain.RetentionRepository, cfg config.Config, logger *slog.Logger) {
+func startRetentionWorker(ctx context.Context, repository domain.RetentionRepository, files *application.FileService, cfg config.Config, logger *slog.Logger) {
 	runCleanup := func() {
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
-		if err := repository.CleanupRetention(cleanupCtx, domain.RetentionConfig{MessageTTL: cfg.MessageRetention, DeviceEventTTL: cfg.DeviceEventRetention, SessionGraceTTL: cfg.SessionRetentionGrace}, time.Now().UTC()); err != nil {
+		now := time.Now().UTC()
+		if err := repository.CleanupRetention(cleanupCtx, domain.RetentionConfig{MessageTTL: cfg.MessageRetention, DeviceEventTTL: cfg.DeviceEventRetention, SessionGraceTTL: cfg.SessionRetentionGrace, FileTTL: cfg.FileRetention}, now); err != nil {
 			logger.Warn("retention cleanup failed", slog.Any("error", err))
+		}
+		if err := files.CleanupExpired(cleanupCtx, now.Add(-cfg.FileRetention), 200); err != nil {
+			logger.Warn("file retention cleanup failed", slog.Any("error", err))
 		}
 	}
 	go runCleanup()

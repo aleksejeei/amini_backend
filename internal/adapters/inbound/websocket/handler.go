@@ -27,6 +27,7 @@ type Handler struct {
 	auth     *application.AuthService
 	messages *application.MessageService
 	chats    *application.ChatService
+	devices  *application.DeviceService
 	syncRepo domain.SyncRepository
 	hub      *Hub
 	upgrader gorillaws.Upgrader
@@ -34,9 +35,9 @@ type Handler struct {
 	logger   *slog.Logger
 }
 
-func NewHandler(auth *application.AuthService, messages *application.MessageService, chats *application.ChatService, syncRepo domain.SyncRepository, hub *Hub, origins origin.Policy, authTimeout time.Duration, logger *slog.Logger) *Handler {
+func NewHandler(auth *application.AuthService, messages *application.MessageService, chats *application.ChatService, devices *application.DeviceService, syncRepo domain.SyncRepository, hub *Hub, origins origin.Policy, authTimeout time.Duration, logger *slog.Logger) *Handler {
 	return &Handler{
-		auth: auth, messages: messages, chats: chats, syncRepo: syncRepo, hub: hub, timeout: authTimeout, logger: logger,
+		auth: auth, messages: messages, chats: chats, devices: devices, syncRepo: syncRepo, hub: hub, timeout: authTimeout, logger: logger,
 		upgrader: gorillaws.Upgrader{
 			ReadBufferSize: 4096, WriteBufferSize: 8192,
 			CheckOrigin: func(r *http.Request) bool {
@@ -60,11 +61,16 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	conn.SetReadLimit(64 * 1024)
 	_ = conn.SetReadDeadline(time.Now().Add(h.timeout))
 	var authEvent inboundEvent
-	if err := conn.ReadJSON(&authEvent); err != nil || (authEvent.Type != "auth" && authEvent.Type != "reauth") || strings.TrimSpace(authEvent.Token) == "" {
+	if err := conn.ReadJSON(&authEvent); err != nil || authEvent.Type != "auth" {
 		writeClose(conn, closeBadRequest, "first websocket event must be auth")
 		return
 	}
-	authContext, err := h.auth.AuthenticateAccessToken(r.Context(), authEvent.Token)
+	var authPayload authPayload
+	if err := json.Unmarshal(authEvent.Payload, &authPayload); err != nil || strings.TrimSpace(authPayload.Token) == "" {
+		writeClose(conn, closeBadRequest, "auth payload must contain token")
+		return
+	}
+	authContext, err := h.auth.AuthenticateAccessToken(r.Context(), authPayload.Token)
 	if err != nil {
 		writeClose(conn, closeUnauthorized, "access token is invalid")
 		return
@@ -78,18 +84,17 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	go h.writePump(c)
 	go h.monitorTokenExpiry(c)
 
-	lastSyncSeq := int64(0)
+	lastSeq := int64(0)
 	if h.syncRepo != nil {
 		if seq, err := h.syncRepo.GetLastSyncSeq(r.Context(), authContext.Device.ID); err == nil {
-			lastSyncSeq = seq
+			lastSeq = seq
 		}
 	}
-	c.enqueue(outgoingEvent{Type: "auth_ok", Payload: map[string]any{
+	c.enqueue(outgoingEvent{Type: "auth_ok", ID: authEvent.ID, Payload: map[string]any{
 		"user_id": authContext.User.ID, "device_id": authContext.Device.ID, "session_id": authContext.Session.ID,
-		"last_sync_seq": lastSyncSeq, "online": h.hub.OnlineUsers(),
+		"last_seq": lastSeq, "online_list": h.hub.OnlineUsers(),
 	}})
 
-	messageAttempts := make([]time.Time, 0, 30)
 	for {
 		var event inboundEvent
 		if err := conn.ReadJSON(&event); err != nil {
@@ -99,42 +104,37 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case "reauth":
 			h.handleReauth(c, event)
 		case "message":
-			now := time.Now()
-			cutoff := now.Add(-time.Minute)
-			kept := messageAttempts[:0]
-			for _, attempt := range messageAttempts {
-				if attempt.After(cutoff) {
-					kept = append(kept, attempt)
-				}
-			}
-			messageAttempts = kept
-			if len(messageAttempts) >= 30 {
+			if !h.hub.AllowMessage(c.userID, 30, time.Minute, time.Now()) {
 				writeControlClose(c.conn, closeRateLimited, "message rate limit exceeded")
 				_ = c.conn.Close()
 				return
 			}
-			messageAttempts = append(messageAttempts, now)
 			h.handleMessage(c, event)
 		case "ack":
 			h.handleAck(c, event)
 		case "read":
 			h.handleRead(c, event)
+		case "get_pubkey":
+			h.handleGetPubkey(c, event)
+		case "set_pubkey":
+			h.handleSetPubkey(c, event)
 		case "online_list":
-			c.enqueue(outgoingEvent{Type: "online_list", Payload: map[string]any{"users": h.hub.OnlineUsers()}})
+			c.enqueue(outgoingEvent{Type: "online_list", ID: event.ID, Payload: map[string]any{"user_ids": h.hub.OnlineUsers()}})
 		case "ping":
-			c.enqueue(outgoingEvent{Type: "pong", Payload: map[string]any{"time": time.Now().UTC()}})
+			c.enqueue(outgoingEvent{Type: "pong", ID: event.ID, Payload: map[string]any{"time": time.Now().UTC().UnixMilli()}})
 		default:
-			c.enqueue(errorEvent("BAD_EVENT", "unsupported websocket event type"))
+			c.enqueue(errorEvent(event.ID, "BAD_EVENT", "unsupported websocket event type"))
 		}
 	}
 }
 
 func (h *Handler) handleReauth(c *client, event inboundEvent) {
-	if strings.TrimSpace(event.Token) == "" {
-		c.enqueue(errorEvent("BAD_EVENT", "token is required"))
+	var payload authPayload
+	if err := json.Unmarshal(event.Payload, &payload); err != nil || strings.TrimSpace(payload.Token) == "" {
+		c.enqueue(errorEvent(event.ID, "BAD_EVENT", "token is required"))
 		return
 	}
-	authContext, err := h.auth.AuthenticateAccessToken(context.Background(), event.Token)
+	authContext, err := h.auth.AuthenticateAccessToken(context.Background(), payload.Token)
 	if err != nil || authContext.User.ID != c.userID || authContext.Device.ID != c.deviceID {
 		writeControlClose(c.conn, closeUnauthorized, "access token is invalid")
 		_ = c.conn.Close()
@@ -143,53 +143,87 @@ func (h *Handler) handleReauth(c *client, event inboundEvent) {
 	c.mu.Lock()
 	c.tokenExpiresAt = authContext.AccessTokenExpiresAt
 	c.mu.Unlock()
-	c.enqueue(outgoingEvent{Type: "auth_ok", Payload: map[string]any{"user_id": c.userID, "device_id": c.deviceID, "session_id": authContext.Session.ID}})
+	c.enqueue(outgoingEvent{Type: "auth_ok", ID: event.ID, Payload: map[string]any{"user_id": c.userID, "device_id": c.deviceID, "session_id": authContext.Session.ID}})
 }
 
 func (h *Handler) handleMessage(c *client, event inboundEvent) {
 	var payload messagePayload
 	if err := json.Unmarshal(event.Payload, &payload); err != nil {
-		c.enqueue(errorEvent("BAD_EVENT", "message payload is invalid"))
+		c.enqueue(errorEvent(event.ID, "BAD_EVENT", "message payload is invalid"))
 		return
 	}
 	keys := make([]domain.MessageKeyInput, 0, len(payload.Keys))
 	for _, key := range payload.Keys {
-		keys = append(keys, domain.MessageKeyInput{DeviceID: key.DeviceID, WrappedKey: key.WrappedKey, Algorithm: key.Algorithm})
+		keys = append(keys, domain.MessageKeyInput{DeviceID: key.DeviceID, Key: key.Key})
 	}
 	result, err := h.messages.SendMessage(context.Background(), application.SendMessageInput{
 		UserID: c.userID, DeviceID: c.deviceID, ChatID: payload.ChatID, ToUserID: payload.To, ClientMsgID: payload.ClientMsgID,
-		Type: payload.Type, Ciphertext: payload.Ciphertext, IV: payload.IV, Keys: keys, Mentions: payload.Mentions, ChatResolver: h.chats,
+		Type: payload.Type, Data: payload.Data, IV: payload.IV, Keys: keys, Mentions: payload.Mentions, ChatResolver: h.chats,
 	})
 	if err != nil {
-		c.enqueue(sanitizedErrorEvent("MESSAGE_REJECTED", err))
+		c.enqueue(sanitizedErrorEvent(event.ID, "MESSAGE_REJECTED", err))
 		return
 	}
-	c.enqueue(outgoingEvent{Type: "message_saved", Payload: map[string]any{
+	c.enqueue(outgoingEvent{Type: "message_saved", ID: event.ID, Payload: map[string]any{
 		"message_id": result.Stored.Message.ID, "chat_id": result.Stored.Message.ChatID, "client_msg_id": result.Stored.Message.ClientMsgID,
-		"chat_seq": result.Stored.Message.ChatSeq, "status": "sent", "duplicate": result.Duplicate, "received_at": result.Stored.Message.CreatedAt,
+		"seq": result.Stored.Message.Seq, "status": "sent", "duplicate": result.Duplicate, "created_at": result.Stored.Message.CreatedAt.UnixMilli(),
 	}})
 }
 
 func (h *Handler) handleAck(c *client, event inboundEvent) {
 	var payload ackPayload
 	if err := json.Unmarshal(event.Payload, &payload); err != nil || payload.MessageID == "" {
-		c.enqueue(errorEvent("BAD_EVENT", "ack payload is invalid"))
+		c.enqueue(errorEvent(event.ID, "BAD_EVENT", "ack payload is invalid"))
 		return
 	}
 	if err := h.messages.AckDelivered(context.Background(), c.userID, c.deviceID, payload.MessageID); err != nil {
-		c.enqueue(sanitizedErrorEvent("ACK_REJECTED", err))
+		c.enqueue(sanitizedErrorEvent(event.ID, "ACK_REJECTED", err))
 	}
 }
 
 func (h *Handler) handleRead(c *client, event inboundEvent) {
 	var payload readPayload
 	if err := json.Unmarshal(event.Payload, &payload); err != nil || payload.ChatID == "" {
-		c.enqueue(errorEvent("BAD_EVENT", "read payload is invalid"))
+		c.enqueue(errorEvent(event.ID, "BAD_EVENT", "read payload is invalid"))
 		return
 	}
-	if err := h.messages.MarkRead(context.Background(), c.userID, c.deviceID, payload.ChatID, payload.UpToSeq); err != nil {
-		c.enqueue(sanitizedErrorEvent("READ_REJECTED", err))
+	if err := h.messages.MarkRead(context.Background(), c.userID, c.deviceID, payload.ChatID, payload.UpToMessageID); err != nil {
+		c.enqueue(sanitizedErrorEvent(event.ID, "READ_REJECTED", err))
 	}
+}
+
+func (h *Handler) handleGetPubkey(c *client, event inboundEvent) {
+	var payload getPubkeyPayload
+	if err := json.Unmarshal(event.Payload, &payload); err != nil || payload.UserID == "" {
+		c.enqueue(errorEvent(event.ID, "BAD_EVENT", "get_pubkey payload is invalid"))
+		return
+	}
+	devices, err := h.devices.ListActiveKeys(context.Background(), payload.UserID)
+	if err != nil {
+		c.enqueue(sanitizedErrorEvent(event.ID, "GET_PUBKEY_REJECTED", err))
+		return
+	}
+	items := make([]map[string]any, 0, len(devices))
+	for _, device := range devices {
+		items = append(items, map[string]any{"device_id": device.ID, "pubkey": device.PublicKey, "fingerprint": device.Fingerprint})
+	}
+	c.enqueue(outgoingEvent{Type: "pubkey", ID: event.ID, Payload: map[string]any{"user_id": payload.UserID, "devices": items}})
+}
+
+func (h *Handler) handleSetPubkey(c *client, event inboundEvent) {
+	var payload setPubkeyPayload
+	if err := json.Unmarshal(event.Payload, &payload); err != nil || payload.PublicKey == "" {
+		c.enqueue(errorEvent(event.ID, "BAD_EVENT", "set_pubkey payload is invalid"))
+		return
+	}
+	device, err := h.devices.RegisterDeviceKey(context.Background(), application.RegisterDeviceKeyInput{
+		UserID: c.userID, DeviceID: c.deviceID, PublicKey: payload.PublicKey,
+	})
+	if err != nil {
+		c.enqueue(sanitizedErrorEvent(event.ID, "SET_PUBKEY_REJECTED", err))
+		return
+	}
+	c.enqueue(outgoingEvent{Type: "pubkey_saved", ID: event.ID, Payload: map[string]any{"device_id": device.ID, "fingerprint": device.Fingerprint}})
 }
 
 func (h *Handler) writePump(c *client) {
@@ -233,31 +267,33 @@ func (h *Handler) monitorTokenExpiry(c *client) {
 		if remaining <= time.Minute && !alreadyNotified {
 			c.lastExpiryNotify = expiresAt
 			c.mu.Unlock()
-			c.enqueue(outgoingEvent{Type: "token_expiring", Payload: map[string]any{"expires_at": expiresAt, "expires_in": int(remaining.Seconds())}})
+			c.enqueue(outgoingEvent{Type: "token_expiring", Payload: map[string]any{"expires_at": expiresAt.UnixMilli(), "expires_in": int(remaining.Seconds())}})
 			continue
 		}
 		c.mu.Unlock()
 	}
 }
 
-func sanitizedErrorEvent(code string, err error) outgoingEvent {
+func sanitizedErrorEvent(id, code string, err error) outgoingEvent {
 	var validationErr *domain.ValidationError
 	switch {
 	case errors.As(err, &validationErr):
-		return errorEvent(code, "request validation failed")
+		return errorEvent(id, code, "request validation failed")
 	case errors.Is(err, domain.ErrAccessDenied):
-		return errorEvent(code, "access denied")
-	case errors.Is(err, domain.ErrChatNotFound), errors.Is(err, domain.ErrMessageNotFound):
-		return errorEvent(code, "object not found")
+		return errorEvent(id, code, "access denied")
+	case errors.Is(err, domain.ErrChatNotFound), errors.Is(err, domain.ErrMessageNotFound), errors.Is(err, domain.ErrUserNotFound):
+		return errorEvent(id, code, "object not found")
+	case errors.Is(err, domain.ErrKeyMismatch):
+		return errorEvent(id, "KEY_MISMATCH", "recipient key set does not match active devices")
 	case errors.Is(err, domain.ErrConflict):
-		return errorEvent(code, "conflicting request")
+		return errorEvent(id, code, "conflicting request")
 	default:
-		return errorEvent(code, "request rejected")
+		return errorEvent(id, code, "request rejected")
 	}
 }
 
-func errorEvent(code, message string) outgoingEvent {
-	return outgoingEvent{Type: "error", Payload: errorPayload{Code: code, Message: message}}
+func errorEvent(id, code, message string) outgoingEvent {
+	return outgoingEvent{Type: "error", ID: id, Payload: errorPayload{Code: code, Message: message}}
 }
 
 func writeClose(conn *gorillaws.Conn, code int, message string) {

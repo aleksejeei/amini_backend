@@ -26,6 +26,7 @@ type ServerConfig struct {
 	HTTPRateLimit         int
 	HTTPRateWindow        time.Duration
 	MaxJSONBodyBytes      int64
+	FileMaxBytes          int64
 	Metrics               *metrics.Metrics
 	MetricsAllowedCIDRs   []string
 }
@@ -38,6 +39,9 @@ type Server struct {
 	chats                *application.ChatService
 	messages             *application.MessageService
 	sync                 *application.SyncService
+	files                *application.FileService
+	push                 *application.PushService
+	keyBackups           *application.KeyBackupService
 	privacy              *application.PrivacyService
 	admin                *application.AdminService
 	audit                *application.AuditService
@@ -58,6 +62,9 @@ func NewServer(
 	chats *application.ChatService,
 	messages *application.MessageService,
 	sync *application.SyncService,
+	files *application.FileService,
+	push *application.PushService,
+	keyBackups *application.KeyBackupService,
 	privacy *application.PrivacyService,
 	admin *application.AdminService,
 	audit *application.AuditService,
@@ -73,6 +80,9 @@ func NewServer(
 		chats:                chats,
 		messages:             messages,
 		sync:                 sync,
+		files:                files,
+		push:                 push,
+		keyBackups:           keyBackups,
 		privacy:              privacy,
 		admin:                admin,
 		audit:                audit,
@@ -108,22 +118,31 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /auth/change-password", s.withAuth(s.handleChangePassword))
 
 	s.mux.HandleFunc("GET /users", s.withAuth(s.handleListUsers))
-	s.mux.HandleFunc("GET /users/me", s.withAuth(s.handleGetMe))
 	s.mux.HandleFunc("GET /users/{userID}/keys", s.withAuth(s.handleGetUserKeys))
 
-	s.mux.HandleFunc("POST /devices", s.withAuth(s.handleRotateCurrentDeviceKey))
+	s.mux.HandleFunc("POST /devices", s.withAuth(s.handleRegisterDeviceKey))
 	s.mux.HandleFunc("GET /devices", s.withAuth(s.handleListDevices))
+	s.mux.HandleFunc("PATCH /devices/{deviceID}", s.withAuth(s.handleRenameDevice))
 	s.mux.HandleFunc("DELETE /devices/{deviceID}", s.withAuth(s.handleRevokeDevice))
 
-	s.mux.HandleFunc("POST /chats", s.withAuth(s.handleCreateChat))
+	s.mux.HandleFunc("POST /groups", s.withAuth(s.handleCreateGroup))
+	s.mux.HandleFunc("GET /groups", s.withAuth(s.handleListGroups))
+	s.mux.HandleFunc("GET /groups/{chatID}", s.withAuth(s.handleGetGroup))
+	s.mux.HandleFunc("POST /groups/{chatID}/members", s.withAuth(s.handleAddGroupMember))
+	s.mux.HandleFunc("DELETE /groups/{chatID}/members/{userID}", s.withAuth(s.handleRemoveGroupMember))
+	s.mux.HandleFunc("PATCH /groups/{chatID}/members/{userID}", s.withAuth(s.handleChangeGroupMemberRole))
 	s.mux.HandleFunc("GET /chats", s.withAuth(s.handleListChats))
 	s.mux.HandleFunc("GET /chats/{chatID}", s.withAuth(s.handleGetChat))
-	s.mux.HandleFunc("POST /chats/{chatID}/messages", s.withAuth(s.handleSendMessage))
+	s.mux.HandleFunc("PATCH /chats/{chatID}/notifications", s.withAuth(s.handleSetChatNotifications))
 	s.mux.HandleFunc("GET /history", s.withAuth(s.handleHistory))
-	s.mux.HandleFunc("POST /chats/{chatID}/members", s.withAuth(s.handleAddChatMember))
-	s.mux.HandleFunc("DELETE /chats/{chatID}/members/{userID}", s.withAuth(s.handleRemoveChatMember))
-	s.mux.HandleFunc("PATCH /chats/{chatID}/members/{userID}", s.withAuth(s.handleChangeChatMemberRole))
 	s.mux.HandleFunc("GET /sync", s.withAuth(s.handleSync))
+	s.mux.HandleFunc("POST /files", s.withAuth(s.handleUploadFile))
+	s.mux.HandleFunc("GET /files/{fileID}", s.withAuth(s.handleDownloadFile))
+	s.mux.HandleFunc("POST /push/subscribe", s.withAuth(s.handlePushSubscribe))
+	s.mux.HandleFunc("DELETE /push/subscribe", s.withAuth(s.handlePushUnsubscribe))
+	s.mux.HandleFunc("GET /me/key-backups", s.withAuth(s.handleListKeyBackups))
+	s.mux.HandleFunc("PUT /devices/{deviceID}/key-backup", s.withAuth(s.handleUpsertKeyBackup))
+	s.mux.HandleFunc("DELETE /devices/{deviceID}/key-backup", s.withAuth(s.handleDeleteKeyBackup))
 	s.mux.HandleFunc("GET /me/export", s.withAuth(s.handleExportMe))
 	s.mux.HandleFunc("DELETE /me", s.withAuth(s.handleDeleteMe))
 	s.mux.HandleFunc("GET /admin/users", s.withAuth(s.handleAdminUsers))

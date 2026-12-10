@@ -11,7 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-const sessionColumns = `id, user_id, device_id, created_at, last_seen_at, idle_expires_at, absolute_expires_at, revoked_at, revoke_reason, ip, user_agent`
+const sessionColumns = `id::text, user_id::text, device_id::text, created_at, last_seen_at, absolute_expires_at, revoked_at, revoke_reason, ip, user_agent`
 
 func scanSession(scanner rowScanner) (domain.AuthSession, error) {
 	var session domain.AuthSession
@@ -21,7 +21,6 @@ func scanSession(scanner rowScanner) (domain.AuthSession, error) {
 		&session.DeviceID,
 		&session.CreatedAt,
 		&session.LastSeenAt,
-		&session.IdleExpiresAt,
 		&session.AbsoluteExpiresAt,
 		&session.RevokedAt,
 		&session.RevokeReason,
@@ -33,15 +32,14 @@ func scanSession(scanner rowScanner) (domain.AuthSession, error) {
 
 func insertSessionAndRefreshTx(ctx context.Context, tx pgx.Tx, session domain.NewSessionRecord, refreshToken domain.NewRefreshTokenRecord) (domain.AuthSession, error) {
 	authSession, err := scanSession(tx.QueryRow(ctx, `
-		INSERT INTO auth_sessions (id, user_id, device_id, created_at, last_seen_at, idle_expires_at, absolute_expires_at, ip, user_agent)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		INSERT INTO auth_sessions (id, user_id, device_id, created_at, last_seen_at, absolute_expires_at, ip, user_agent)
+		VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8)
 		RETURNING `+sessionColumns,
 		session.ID,
 		session.UserID,
 		session.DeviceID,
 		session.CreatedAt,
 		session.LastSeenAt,
-		session.IdleExpiresAt,
 		session.AbsoluteExpiresAt,
 		session.IP,
 		session.UserAgent,
@@ -51,7 +49,7 @@ func insertSessionAndRefreshTx(ctx context.Context, tx pgx.Tx, session domain.Ne
 	}
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO refresh_tokens (id, session_id, token_hash, created_at, expires_at)
-		VALUES ($1, $2, $3, $4, $5)
+		VALUES ($1::uuid, $2::uuid, $3, $4, $5)
 	`, refreshToken.ID, refreshToken.SessionID, refreshToken.TokenHash, refreshToken.CreatedAt, refreshToken.ExpiresAt); err != nil {
 		return domain.AuthSession{}, fmt.Errorf("create refresh token: %w", err)
 	}
@@ -63,13 +61,13 @@ func (s *Store) GetAuthContext(ctx context.Context, sessionID string) (domain.Au
 	var userStatus, userRole string
 	err := s.pool.QueryRow(ctx, `
 		SELECT
-			u.id, u.username, u.username_normalized, u.status, u.role, u.consent_policy_version, u.consent_at, u.created_at, u.updated_at,
-			d.id, d.user_id, d.name, d.public_key, d.key_algorithm, d.key_fingerprint, d.created_at, d.updated_at, d.last_seen_at, d.revoked_at,
-			s.id, s.user_id, s.device_id, s.created_at, s.last_seen_at, s.idle_expires_at, s.absolute_expires_at, s.revoked_at, s.revoke_reason, s.ip, s.user_agent
+			u.id::text, u.username, u.username_normalized, u.status, u.role, u.consent_policy_version, u.consent_at, u.created_at, u.updated_at,
+			d.id::text, d.user_id::text, d.name, COALESCE(d.pubkey, ''), d.key_algorithm, COALESCE(d.fingerprint, ''), d.created_at, d.updated_at, d.last_seen_at, d.revoked_at,
+			s.id::text, s.user_id::text, s.device_id::text, s.created_at, s.last_seen_at, s.absolute_expires_at, s.revoked_at, s.revoke_reason, s.ip, s.user_agent
 		FROM auth_sessions s
 		JOIN users u ON u.id = s.user_id
 		JOIN devices d ON d.id = s.device_id
-		WHERE s.id = $1
+		WHERE s.id = $1::uuid
 	`, sessionID).Scan(
 		&authContext.User.ID,
 		&authContext.User.Username,
@@ -85,7 +83,7 @@ func (s *Store) GetAuthContext(ctx context.Context, sessionID string) (domain.Au
 		&authContext.Device.Name,
 		&authContext.Device.PublicKey,
 		&authContext.Device.KeyAlgorithm,
-		&authContext.Device.KeyFingerprint,
+		&authContext.Device.Fingerprint,
 		&authContext.Device.CreatedAt,
 		&authContext.Device.UpdatedAt,
 		&authContext.Device.LastSeenAt,
@@ -95,7 +93,6 @@ func (s *Store) GetAuthContext(ctx context.Context, sessionID string) (domain.Au
 		&authContext.Session.DeviceID,
 		&authContext.Session.CreatedAt,
 		&authContext.Session.LastSeenAt,
-		&authContext.Session.IdleExpiresAt,
 		&authContext.Session.AbsoluteExpiresAt,
 		&authContext.Session.RevokedAt,
 		&authContext.Session.RevokeReason,
@@ -113,15 +110,14 @@ func (s *Store) GetAuthContext(ctx context.Context, sessionID string) (domain.Au
 	return authContext, nil
 }
 
-func (s *Store) TouchSession(ctx context.Context, sessionID string, seenAt, idleExpiresAt time.Time) error {
+func (s *Store) TouchSession(ctx context.Context, sessionID string, seenAt time.Time) error {
 	_, err := s.pool.Exec(ctx, `
 		UPDATE auth_sessions
-		SET last_seen_at = $2,
-		    idle_expires_at = $3
-		WHERE id = $1
+		SET last_seen_at = $2
+		WHERE id = $1::uuid
 		  AND revoked_at IS NULL
 		  AND absolute_expires_at > $2
-	`, sessionID, seenAt, idleExpiresAt)
+	`, sessionID, seenAt)
 	if err != nil {
 		return fmt.Errorf("touch auth session: %w", err)
 	}
@@ -136,11 +132,11 @@ func (s *Store) RotateRefreshToken(ctx context.Context, input domain.RotateRefre
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	var refreshTokenID, sessionID, userID, deviceID string
-	var refreshExpiresAt, idleExpiresAt, absoluteExpiresAt time.Time
+	var refreshExpiresAt, absoluteExpiresAt time.Time
 	var refreshUsedAt, refreshRevokedAt, sessionRevokedAt *time.Time
 	err = tx.QueryRow(ctx, `
-		SELECT rt.id, rt.session_id, rt.expires_at, rt.used_at, rt.revoked_at,
-		       s.user_id, s.device_id, s.idle_expires_at, s.absolute_expires_at, s.revoked_at
+		SELECT rt.id::text, rt.session_id::text, rt.expires_at, rt.used_at, rt.revoked_at,
+		       s.user_id::text, s.device_id::text, s.absolute_expires_at, s.revoked_at
 		FROM refresh_tokens rt
 		JOIN auth_sessions s ON s.id = rt.session_id
 		WHERE rt.token_hash = $1
@@ -153,7 +149,6 @@ func (s *Store) RotateRefreshToken(ctx context.Context, input domain.RotateRefre
 		&refreshRevokedAt,
 		&userID,
 		&deviceID,
-		&idleExpiresAt,
 		&absoluteExpiresAt,
 		&sessionRevokedAt,
 	)
@@ -173,17 +168,10 @@ func (s *Store) RotateRefreshToken(ctx context.Context, input domain.RotateRefre
 		}
 		return domain.AuthContext{}, &domain.RefreshTokenReuseError{UserID: userID, DeviceID: deviceID, SessionID: sessionID}
 	}
-	if refreshRevokedAt != nil || sessionRevokedAt != nil {
-		return domain.AuthContext{}, domain.ErrInvalidToken
-	}
-	if !input.Now.Before(refreshExpiresAt) || !input.Now.Before(idleExpiresAt) || !input.Now.Before(absoluteExpiresAt) {
-		return domain.AuthContext{}, domain.ErrTokenExpired
+	if refreshRevokedAt != nil || sessionRevokedAt != nil || !input.Now.Before(refreshExpiresAt) || !input.Now.Before(absoluteExpiresAt) {
+		return domain.AuthContext{}, domain.ErrRefreshTokenExpired
 	}
 
-	newIdleExpiresAt := input.SessionIdleExpiresAt
-	if newIdleExpiresAt.After(absoluteExpiresAt) {
-		newIdleExpiresAt = absoluteExpiresAt
-	}
 	newTokenExpiresAt := input.NewToken.ExpiresAt
 	if newTokenExpiresAt.After(absoluteExpiresAt) {
 		newTokenExpiresAt = absoluteExpiresAt
@@ -192,23 +180,22 @@ func (s *Store) RotateRefreshToken(ctx context.Context, input domain.RotateRefre
 	if _, err := tx.Exec(ctx, `
 		UPDATE refresh_tokens
 		SET used_at = $2,
-		    replaced_by_token_id = $3
-		WHERE id = $1
+		    replaced_by_token_id = $3::uuid
+		WHERE id = $1::uuid
 	`, refreshTokenID, input.Now, input.NewToken.ID); err != nil {
 		return domain.AuthContext{}, fmt.Errorf("mark refresh token used: %w", err)
 	}
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO refresh_tokens (id, session_id, token_hash, created_at, expires_at)
-		VALUES ($1, $2, $3, $4, $5)
+		VALUES ($1::uuid, $2::uuid, $3, $4, $5)
 	`, input.NewToken.ID, sessionID, input.NewToken.TokenHash, input.NewToken.CreatedAt, newTokenExpiresAt); err != nil {
 		return domain.AuthContext{}, fmt.Errorf("insert rotated refresh token: %w", err)
 	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE auth_sessions
-		SET last_seen_at = $2,
-		    idle_expires_at = $3
-		WHERE id = $1
-	`, sessionID, input.SessionLastSeenAt, newIdleExpiresAt); err != nil {
+		SET last_seen_at = $2
+		WHERE id = $1::uuid
+	`, sessionID, input.SessionLastSeenAt); err != nil {
 		return domain.AuthContext{}, fmt.Errorf("update session during refresh rotation: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -228,7 +215,7 @@ func (s *Store) RevokeSession(ctx context.Context, sessionID, reason string, rev
 		UPDATE auth_sessions
 		SET revoked_at = COALESCE(revoked_at, $2),
 		    revoke_reason = COALESCE(revoke_reason, $3)
-		WHERE id = $1
+		WHERE id = $1::uuid
 	`, sessionID, revokedAt, reason)
 	if err != nil {
 		return fmt.Errorf("revoke auth session: %w", err)
@@ -239,7 +226,7 @@ func (s *Store) RevokeSession(ctx context.Context, sessionID, reason string, rev
 	if _, err := tx.Exec(ctx, `
 		UPDATE refresh_tokens
 		SET revoked_at = COALESCE(revoked_at, $2)
-		WHERE session_id = $1
+		WHERE session_id = $1::uuid
 	`, sessionID, revokedAt); err != nil {
 		return fmt.Errorf("revoke session refresh tokens: %w", err)
 	}
@@ -270,7 +257,7 @@ func revokeSessionsForUserTx(ctx context.Context, tx pgx.Tx, userID, reason stri
 		UPDATE auth_sessions
 		SET revoked_at = COALESCE(revoked_at, $2),
 		    revoke_reason = COALESCE(revoke_reason, $3)
-		WHERE user_id = $1 AND revoked_at IS NULL
+		WHERE user_id = $1::uuid AND revoked_at IS NULL
 	`, userID, revokedAt, reason); err != nil {
 		return fmt.Errorf("revoke user sessions: %w", err)
 	}
@@ -279,7 +266,7 @@ func revokeSessionsForUserTx(ctx context.Context, tx pgx.Tx, userID, reason stri
 		SET revoked_at = COALESCE(rt.revoked_at, $2)
 		FROM auth_sessions s
 		WHERE rt.session_id = s.id
-		  AND s.user_id = $1
+		  AND s.user_id = $1::uuid
 		  AND rt.revoked_at IS NULL
 	`, userID, revokedAt); err != nil {
 		return fmt.Errorf("revoke user refresh tokens: %w", err)
@@ -292,14 +279,14 @@ func revokeSessionTx(ctx context.Context, tx pgx.Tx, sessionID, reason string, r
 		UPDATE auth_sessions
 		SET revoked_at = COALESCE(revoked_at, $2),
 		    revoke_reason = COALESCE(revoke_reason, $3)
-		WHERE id = $1
+		WHERE id = $1::uuid
 	`, sessionID, revokedAt, reason); err != nil {
 		return fmt.Errorf("revoke session in transaction: %w", err)
 	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE refresh_tokens
 		SET revoked_at = COALESCE(revoked_at, $2)
-		WHERE session_id = $1
+		WHERE session_id = $1::uuid
 	`, sessionID, revokedAt); err != nil {
 		return fmt.Errorf("revoke refresh tokens in transaction: %w", err)
 	}
@@ -311,7 +298,7 @@ func revokeSessionsForDeviceTx(ctx context.Context, tx pgx.Tx, deviceID, reason 
 		UPDATE auth_sessions
 		SET revoked_at = COALESCE(revoked_at, $2),
 		    revoke_reason = COALESCE(revoke_reason, $3)
-		WHERE device_id = $1 AND revoked_at IS NULL
+		WHERE device_id = $1::uuid AND revoked_at IS NULL
 	`, deviceID, revokedAt, reason); err != nil {
 		return fmt.Errorf("revoke device sessions: %w", err)
 	}
@@ -320,7 +307,7 @@ func revokeSessionsForDeviceTx(ctx context.Context, tx pgx.Tx, deviceID, reason 
 		SET revoked_at = COALESCE(rt.revoked_at, $2)
 		FROM auth_sessions s
 		WHERE rt.session_id = s.id
-		  AND s.device_id = $1
+		  AND s.device_id = $1::uuid
 		  AND rt.revoked_at IS NULL
 	`, deviceID, revokedAt); err != nil {
 		return fmt.Errorf("revoke device refresh tokens: %w", err)

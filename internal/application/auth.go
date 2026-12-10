@@ -17,7 +17,7 @@ import (
 )
 
 type AuthServiceConfig struct {
-	SessionIdleTTL     time.Duration
+	RefreshTTL         time.Duration
 	SessionAbsoluteTTL time.Duration
 	LoginMaxAttempts   int
 	LoginWindow        time.Duration
@@ -51,10 +51,8 @@ type RegisterInput struct {
 }
 
 type LoginDeviceInput struct {
-	DeviceID     string
-	Name         string
-	PublicKey    string
-	KeyAlgorithm string
+	DeviceID string
+	Name     string
 }
 
 type LoginInput struct {
@@ -78,11 +76,12 @@ type ChangePasswordInput struct {
 }
 
 type AuthResult struct {
-	User         domain.User
-	Device       domain.Device
-	Session      domain.AuthSession
-	AccessToken  domain.AuthToken
-	RefreshToken string
+	User             domain.User
+	Device           domain.Device
+	Session          domain.AuthSession
+	AccessToken      domain.AuthToken
+	RefreshToken     string
+	RefreshExpiresAt time.Time
 }
 
 func (s *AuthService) SetRealtimePublisher(publisher domain.RealtimePublisher) {
@@ -198,7 +197,7 @@ func (s *AuthService) Login(ctx context.Context, input LoginInput) (AuthResult, 
 	}
 	if authUser.Status != domain.UserStatusActive {
 		s.recordAuthAudit(ctx, input.Security, authUser.ID, "", "auth.login", "user", authUser.ID, AuditResultFailure, map[string]any{"reason": "user_not_active"})
-		return AuthResult{}, domain.ErrUserInactive
+		return AuthResult{}, domain.ErrAccountBlocked
 	}
 
 	device, session, refreshToken, err := s.createDeviceBoundSession(ctx, authUser.ID, input.Device, input.Security, now)
@@ -219,11 +218,12 @@ func (s *AuthService) Login(ctx context.Context, input LoginInput) (AuthResult, 
 
 	s.recordAuthAudit(ctx, input.Security, authUser.ID, device.ID, "auth.login", "session", session.ID, AuditResultSuccess, nil)
 	return AuthResult{
-		User:         authUser.User,
-		Device:       device,
-		Session:      session,
-		AccessToken:  accessToken,
-		RefreshToken: refreshToken,
+		User:             authUser.User,
+		Device:           device,
+		Session:          session,
+		AccessToken:      accessToken,
+		RefreshToken:     refreshToken,
+		RefreshExpiresAt: now.Add(s.config.RefreshTTL),
 	}, nil
 }
 
@@ -239,19 +239,16 @@ func (s *AuthService) Refresh(ctx context.Context, input RefreshInput) (AuthResu
 		return AuthResult{}, err
 	}
 
-	newSessionLastSeen := now
-	newIdleExpiresAt := now.Add(s.config.SessionIdleTTL)
 	authContext, err := s.sessions.RotateRefreshToken(ctx, domain.RotateRefreshTokenInput{
 		PresentedTokenHash: hashRefreshToken(presentedToken),
 		NewToken: domain.NewRefreshTokenRecord{
 			ID:        uuid.NewString(),
 			TokenHash: newRefreshHash,
 			CreatedAt: now,
-			ExpiresAt: newIdleExpiresAt,
+			ExpiresAt: now.Add(s.config.RefreshTTL),
 		},
-		SessionLastSeenAt:    newSessionLastSeen,
-		SessionIdleExpiresAt: newIdleExpiresAt,
-		Now:                  now,
+		SessionLastSeenAt: now,
+		Now:               now,
 	})
 	if err != nil {
 		var reuseErr *domain.RefreshTokenReuseError
@@ -264,12 +261,15 @@ func (s *AuthService) Refresh(ctx context.Context, input RefreshInput) (AuthResu
 		return AuthResult{}, err
 	}
 	if authContext.User.Status != domain.UserStatusActive {
-		return AuthResult{}, domain.ErrUserInactive
+		return AuthResult{}, domain.ErrAccountBlocked
 	}
-	if authContext.Session.RevokedAt != nil || authContext.Device.RevokedAt != nil {
-		return AuthResult{}, domain.ErrInvalidToken
+	if authContext.Device.RevokedAt != nil {
+		return AuthResult{}, domain.ErrDeviceRevoked
 	}
-	if !now.Before(authContext.Session.IdleExpiresAt) || !now.Before(authContext.Session.AbsoluteExpiresAt) {
+	if authContext.Session.RevokedAt != nil {
+		return AuthResult{}, domain.ErrRefreshTokenExpired
+	}
+	if !now.Before(authContext.Session.AbsoluteExpiresAt) {
 		return AuthResult{}, domain.ErrTokenExpired
 	}
 
@@ -280,11 +280,12 @@ func (s *AuthService) Refresh(ctx context.Context, input RefreshInput) (AuthResu
 
 	s.recordAuthAudit(ctx, input.Security, authContext.User.ID, authContext.Device.ID, "auth.refresh", "session", authContext.Session.ID, AuditResultSuccess, nil)
 	return AuthResult{
-		User:         authContext.User,
-		Device:       authContext.Device,
-		Session:      authContext.Session,
-		AccessToken:  accessToken,
-		RefreshToken: newRefreshToken,
+		User:             authContext.User,
+		Device:           authContext.Device,
+		Session:          authContext.Session,
+		AccessToken:      accessToken,
+		RefreshToken:     newRefreshToken,
+		RefreshExpiresAt: now.Add(s.config.RefreshTTL),
 	}, nil
 }
 
@@ -345,26 +346,24 @@ func (s *AuthService) AuthenticateAccessToken(ctx context.Context, token string)
 	if authContext.User.ID != claims.UserID || authContext.Device.ID != claims.DeviceID || authContext.Session.ID != claims.SessionID {
 		return domain.AuthContext{}, domain.ErrInvalidToken
 	}
-	if authContext.Session.RevokedAt != nil || authContext.Device.RevokedAt != nil {
+	if authContext.Device.RevokedAt != nil {
+		return domain.AuthContext{}, domain.ErrDeviceRevoked
+	}
+	if authContext.Session.RevokedAt != nil {
 		return domain.AuthContext{}, domain.ErrInvalidToken
 	}
-	if !now.Before(authContext.Session.IdleExpiresAt) || !now.Before(authContext.Session.AbsoluteExpiresAt) {
+	if !now.Before(authContext.Session.AbsoluteExpiresAt) {
 		return domain.AuthContext{}, domain.ErrTokenExpired
 	}
 	if authContext.User.Status != domain.UserStatusActive {
-		return domain.AuthContext{}, domain.ErrUserInactive
+		return domain.AuthContext{}, domain.ErrAccountBlocked
 	}
 
 	if now.Sub(authContext.Session.LastSeenAt) >= time.Minute {
-		idleExpiresAt := now.Add(s.config.SessionIdleTTL)
-		if idleExpiresAt.After(authContext.Session.AbsoluteExpiresAt) {
-			idleExpiresAt = authContext.Session.AbsoluteExpiresAt
-		}
-		if err := s.sessions.TouchSession(ctx, authContext.Session.ID, now, idleExpiresAt); err != nil {
+		if err := s.sessions.TouchSession(ctx, authContext.Session.ID, now); err != nil {
 			return domain.AuthContext{}, fmt.Errorf("touch session: %w", err)
 		}
 		authContext.Session.LastSeenAt = now
-		authContext.Session.IdleExpiresAt = idleExpiresAt
 	}
 	authContext.AccessTokenExpiresAt = claims.ExpiresAt
 	return authContext, nil
@@ -396,10 +395,7 @@ func (s *AuthService) failLogin(ctx context.Context, usernameNormalized string, 
 
 func (s *AuthService) createDeviceBoundSession(ctx context.Context, userID string, input LoginDeviceInput, securityContext domain.SecurityContext, now time.Time) (domain.Device, domain.AuthSession, string, error) {
 	absoluteExpiresAt := now.Add(s.config.SessionAbsoluteTTL)
-	idleExpiresAt := now.Add(s.config.SessionIdleTTL)
-	if idleExpiresAt.After(absoluteExpiresAt) {
-		idleExpiresAt = absoluteExpiresAt
-	}
+	refreshExpiresAt := now.Add(s.config.RefreshTTL)
 
 	refreshToken, refreshHash, err := generateRefreshToken()
 	if err != nil {
@@ -411,16 +407,17 @@ func (s *AuthService) createDeviceBoundSession(ctx context.Context, userID strin
 		SessionID: sessionID,
 		TokenHash: refreshHash,
 		CreatedAt: now,
-		ExpiresAt: idleExpiresAt,
+		ExpiresAt: refreshExpiresAt,
 	}
 
 	deviceID := strings.TrimSpace(input.DeviceID)
+	name := strings.TrimSpace(input.Name)
 	if deviceID != "" {
 		if err := validateUUID(deviceID, "device.device_id"); err != nil {
 			return domain.Device{}, domain.AuthSession{}, "", err
 		}
-		if strings.TrimSpace(input.Name) != "" || strings.TrimSpace(input.PublicKey) != "" || strings.TrimSpace(input.KeyAlgorithm) != "" {
-			return domain.Device{}, domain.AuthSession{}, "", domain.NewValidationError("device", "only device_id is allowed when signing in with an existing device")
+		if name != "" {
+			return domain.Device{}, domain.AuthSession{}, "", domain.NewValidationError("device.name", "must be empty when signing in with an existing device")
 		}
 		session := domain.NewSessionRecord{
 			ID:                sessionID,
@@ -428,7 +425,6 @@ func (s *AuthService) createDeviceBoundSession(ctx context.Context, userID strin
 			DeviceID:          deviceID,
 			CreatedAt:         now,
 			LastSeenAt:        now,
-			IdleExpiresAt:     idleExpiresAt,
 			AbsoluteExpiresAt: absoluteExpiresAt,
 			IP:                truncateString(securityContext.IP, 128),
 			UserAgent:         truncateString(securityContext.UserAgent, 512),
@@ -440,35 +436,16 @@ func (s *AuthService) createDeviceBoundSession(ctx context.Context, userID strin
 		return device, authSession, refreshToken, nil
 	}
 
-	name := strings.TrimSpace(input.Name)
-	violations := make([]domain.FieldViolation, 0, 3)
 	if err := validateDeviceName(name); err != nil {
-		if validationErr, ok := err.(*domain.ValidationError); ok {
-			violations = append(violations, validationErr.Violations...)
-		}
+		return domain.Device{}, domain.AuthSession{}, "", err
 	}
-	fingerprint, keyErr := validateRSAPublicKey(strings.TrimSpace(input.PublicKey), strings.TrimSpace(input.KeyAlgorithm))
-	if keyErr != nil {
-		if validationErr, ok := keyErr.(*domain.ValidationError); ok {
-			violations = append(violations, validationErr.Violations...)
-		} else {
-			return domain.Device{}, domain.AuthSession{}, "", keyErr
-		}
-	}
-	if len(violations) > 0 {
-		return domain.Device{}, domain.AuthSession{}, "", domain.NewValidationErrors(violations)
-	}
-
 	newDeviceID := uuid.NewString()
 	deviceRecord := domain.NewDeviceRecord{
-		ID:             newDeviceID,
-		UserID:         userID,
-		Name:           name,
-		PublicKey:      strings.TrimSpace(input.PublicKey),
-		KeyAlgorithm:   strings.TrimSpace(input.KeyAlgorithm),
-		KeyFingerprint: fingerprint,
-		CreatedAt:      now,
-		LastSeenAt:     now,
+		ID:         newDeviceID,
+		UserID:     userID,
+		Name:       name,
+		CreatedAt:  now,
+		LastSeenAt: now,
 	}
 	session := domain.NewSessionRecord{
 		ID:                sessionID,
@@ -476,7 +453,6 @@ func (s *AuthService) createDeviceBoundSession(ctx context.Context, userID strin
 		DeviceID:          newDeviceID,
 		CreatedAt:         now,
 		LastSeenAt:        now,
-		IdleExpiresAt:     idleExpiresAt,
 		AbsoluteExpiresAt: absoluteExpiresAt,
 		IP:                truncateString(securityContext.IP, 128),
 		UserAgent:         truncateString(securityContext.UserAgent, 512),

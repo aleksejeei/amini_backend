@@ -13,13 +13,15 @@ import (
 	"github.com/joho/godotenv"
 )
 
+const MaxFileBytes int64 = 25 * 1024 * 1024
+
 type Config struct {
 	Env                    string
 	HTTPAddr               string
 	DatabaseURL            string
 	JWTSecret              string
 	AccessTTL              time.Duration
-	SessionIdleTTL         time.Duration
+	RefreshTTL             time.Duration
 	SessionAbsoluteTTL     time.Duration
 	Argon2MemoryKIB        uint32
 	Argon2Iterations       uint32
@@ -42,6 +44,15 @@ type Config struct {
 	MessageRetention       time.Duration
 	DeviceEventRetention   time.Duration
 	SessionRetentionGrace  time.Duration
+	FileRetention          time.Duration
+	FileStorageDir         string
+	FileMaxBytes           int64
+	FileAllowedTypes       []string
+	KeyBackupMaxBytes      int64
+	PushEnabled            bool
+	VAPIDPublicKey         string
+	VAPIDPrivateKey        string
+	VAPIDSubject           string
 }
 
 func Load() (Config, error) {
@@ -49,14 +60,15 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("load .env: %w", err)
 	}
 
+	retentionDays := 365
 	cfg := Config{
 		Env:                    getEnv("APP_ENV", "development"),
 		HTTPAddr:               getEnv("HTTP_ADDR", ":8080"),
 		DatabaseURL:            firstEnv("DATABASE_URL", "DB_DSN"),
 		JWTSecret:              getEnv("JWT_SECRET", "dev-only-secret-change-me"),
 		AccessTTL:              15 * time.Minute,
-		SessionIdleTTL:         8 * time.Hour,
-		SessionAbsoluteTTL:     12 * time.Hour,
+		RefreshTTL:             14 * 24 * time.Hour,
+		SessionAbsoluteTTL:     30 * 24 * time.Hour,
 		Argon2MemoryKIB:        64 * 1024,
 		Argon2Iterations:       3,
 		Argon2Parallelism:      2,
@@ -75,9 +87,16 @@ func Load() (Config, error) {
 		MaxJSONBodyBytes:       1 << 20,
 		MetricsAllowedCIDRs:    splitCSV(os.Getenv("METRICS_ALLOWED_CIDRS")),
 		AdminBootstrapUsername: strings.TrimSpace(os.Getenv("ADMIN_BOOTSTRAP_USERNAME")),
-		MessageRetention:       365 * 24 * time.Hour,
 		DeviceEventRetention:   30 * 24 * time.Hour,
 		SessionRetentionGrace:  30 * 24 * time.Hour,
+		FileRetention:          30 * 24 * time.Hour,
+		FileStorageDir:         getEnv("FILE_STORAGE_DIR", "./data/files"),
+		FileMaxBytes:           MaxFileBytes,
+		FileAllowedTypes:       defaultFileAllowedTypes(),
+		KeyBackupMaxBytes:      64 * 1024,
+		VAPIDPublicKey:         strings.TrimSpace(os.Getenv("VAPID_PUBLIC_KEY")),
+		VAPIDPrivateKey:        strings.TrimSpace(os.Getenv("VAPID_PRIVATE_KEY")),
+		VAPIDSubject:           strings.TrimSpace(os.Getenv("VAPID_SUBJECT")),
 	}
 	if cfg.DatabaseURL == "" {
 		cfg.DatabaseURL = "postgres://amini:amini@localhost:5433/amini?sslmode=disable"
@@ -87,7 +106,7 @@ func Load() (Config, error) {
 	if cfg.AccessTTL, err = durationEnv("ACCESS_TTL", cfg.AccessTTL); err != nil {
 		return Config{}, err
 	}
-	if cfg.SessionIdleTTL, err = durationEnv("SESSION_IDLE_TTL", cfg.SessionIdleTTL); err != nil {
+	if cfg.RefreshTTL, err = durationEnv("REFRESH_TTL", cfg.RefreshTTL); err != nil {
 		return Config{}, err
 	}
 	if cfg.SessionAbsoluteTTL, err = durationEnv("SESSION_ABSOLUTE_TTL", cfg.SessionAbsoluteTTL); err != nil {
@@ -131,9 +150,10 @@ func Load() (Config, error) {
 	if cfg.LoginMaxAttempts, err = intEnv("LOGIN_MAX_ATTEMPTS", cfg.LoginMaxAttempts); err != nil {
 		return Config{}, err
 	}
-	if cfg.MessageRetention, err = durationEnv("MESSAGE_RETENTION", cfg.MessageRetention); err != nil {
+	if retentionDays, err = intEnv("RETENTION_DAYS", retentionDays); err != nil {
 		return Config{}, err
 	}
+	cfg.MessageRetention = time.Duration(retentionDays) * 24 * time.Hour
 	if cfg.DeviceEventRetention, err = durationEnv("DEVICE_EVENT_RETENTION", cfg.DeviceEventRetention); err != nil {
 		return Config{}, err
 	}
@@ -143,10 +163,25 @@ func Load() (Config, error) {
 	if cfg.MaxJSONBodyBytes, err = int64Env("MAX_JSON_BODY_BYTES", cfg.MaxJSONBodyBytes); err != nil {
 		return Config{}, err
 	}
+	if cfg.FileRetention, err = durationEnv("FILE_RETENTION", cfg.FileRetention); err != nil {
+		return Config{}, err
+	}
+	if cfg.FileMaxBytes, err = int64Env("FILE_MAX_BYTES", cfg.FileMaxBytes); err != nil {
+		return Config{}, err
+	}
+	if cfg.KeyBackupMaxBytes, err = int64Env("KEY_BACKUP_MAX_BYTES", cfg.KeyBackupMaxBytes); err != nil {
+		return Config{}, err
+	}
+	if value := splitCSV(os.Getenv("FILE_ALLOWED_TYPES")); len(value) > 0 {
+		cfg.FileAllowedTypes = value
+	}
 	if cfg.CookieSecure, err = boolEnv("COOKIE_SECURE", cfg.CookieSecure); err != nil {
 		return Config{}, err
 	}
 	if cfg.TrustProxyHeaders, err = boolEnv("TRUST_PROXY_HEADERS", cfg.TrustProxyHeaders); err != nil {
+		return Config{}, err
+	}
+	if cfg.PushEnabled, err = boolEnv("PUSH_ENABLED", cfg.VAPIDPublicKey != "" && cfg.VAPIDPrivateKey != ""); err != nil {
 		return Config{}, err
 	}
 
@@ -156,14 +191,11 @@ func Load() (Config, error) {
 	if cfg.AccessTTL <= 0 || cfg.AccessTTL > 15*time.Minute {
 		return Config{}, errors.New("ACCESS_TTL must be positive and not exceed 15m")
 	}
-	if cfg.SessionIdleTTL <= 0 || cfg.SessionIdleTTL > 8*time.Hour {
-		return Config{}, errors.New("SESSION_IDLE_TTL must be positive and not exceed 8h")
+	if cfg.RefreshTTL <= 0 || cfg.RefreshTTL > 30*24*time.Hour {
+		return Config{}, errors.New("REFRESH_TTL must be positive and not exceed 30d")
 	}
-	if cfg.SessionAbsoluteTTL <= 0 || cfg.SessionAbsoluteTTL > 12*time.Hour {
-		return Config{}, errors.New("SESSION_ABSOLUTE_TTL must be positive and not exceed 12h")
-	}
-	if cfg.SessionIdleTTL > cfg.SessionAbsoluteTTL {
-		return Config{}, errors.New("SESSION_IDLE_TTL must not exceed SESSION_ABSOLUTE_TTL")
+	if cfg.SessionAbsoluteTTL <= 0 || cfg.SessionAbsoluteTTL > 30*24*time.Hour {
+		return Config{}, errors.New("SESSION_ABSOLUTE_TTL must be positive and not exceed 30d")
 	}
 	if cfg.Argon2MemoryKIB < 8*1024 {
 		return Config{}, errors.New("ARGON2_MEMORY_KIB must be at least 8192")
@@ -177,8 +209,33 @@ func Load() (Config, error) {
 	if len(cfg.MetricsAllowedCIDRs) == 0 {
 		cfg.MetricsAllowedCIDRs = []string{"127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "::1/128", "fc00::/7"}
 	}
-	if cfg.RegistrationWindow <= 0 || cfg.LoginWindow <= 0 || cfg.LoginLockout <= 0 || cfg.WSAuthTimeout <= 0 || cfg.HTTPRateWindow <= 0 || cfg.MessageRetention <= 0 || cfg.DeviceEventRetention <= 0 || cfg.SessionRetentionGrace <= 0 {
+	if cfg.RegistrationWindow <= 0 || cfg.LoginWindow <= 0 || cfg.LoginLockout <= 0 || cfg.WSAuthTimeout <= 0 || cfg.HTTPRateWindow <= 0 || cfg.MessageRetention <= 0 || cfg.DeviceEventRetention <= 0 || cfg.SessionRetentionGrace <= 0 || cfg.FileRetention <= 0 {
 		return Config{}, errors.New("rate-limit windows, retention durations and WS_AUTH_TIMEOUT must be positive")
+	}
+	if retentionDays <= 0 || retentionDays > 3650 {
+		return Config{}, errors.New("RETENTION_DAYS must be between 1 and 3650")
+	}
+	if cfg.FileMaxBytes <= 0 || cfg.FileMaxBytes > MaxFileBytes {
+		return Config{}, fmt.Errorf("FILE_MAX_BYTES must be positive and not exceed %d", MaxFileBytes)
+	}
+	if cfg.KeyBackupMaxBytes <= 0 || cfg.KeyBackupMaxBytes > 1024*1024 {
+		return Config{}, errors.New("KEY_BACKUP_MAX_BYTES must be positive and not exceed 1048576")
+	}
+	if strings.TrimSpace(cfg.FileStorageDir) == "" {
+		return Config{}, errors.New("FILE_STORAGE_DIR must not be empty")
+	}
+	for _, fileType := range cfg.FileAllowedTypes {
+		if !strings.Contains(fileType, "/") || strings.ContainsAny(fileType, " \t\r\n") {
+			return Config{}, fmt.Errorf("FILE_ALLOWED_TYPES entry %q must be a MIME type", fileType)
+		}
+	}
+	if cfg.PushEnabled {
+		if cfg.VAPIDPublicKey == "" || cfg.VAPIDPrivateKey == "" {
+			return Config{}, errors.New("VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY are required when PUSH_ENABLED=true")
+		}
+		if cfg.VAPIDSubject == "" || (!strings.HasPrefix(cfg.VAPIDSubject, "mailto:") && !strings.HasPrefix(cfg.VAPIDSubject, "https://")) {
+			return Config{}, errors.New("VAPID_SUBJECT must start with mailto: or https:// when PUSH_ENABLED=true")
+		}
 	}
 
 	if err := validateAllowedOrigins(cfg.AllowedOrigins, strings.EqualFold(cfg.Env, "production")); err != nil {
@@ -216,6 +273,21 @@ func Load() (Config, error) {
 	return cfg, nil
 }
 
+func defaultFileAllowedTypes() []string {
+	return []string{
+		"text/plain",
+		"application/pdf",
+		"image/png",
+		"image/jpeg",
+		"image/webp",
+		"image/gif",
+		"application/zip",
+		"application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+		"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+		"application/vnd.openxmlformats-officedocument.presentationml.presentation",
+	}
+}
+
 func getEnv(key, fallback string) string {
 	if value := os.Getenv(key); value != "" {
 		return value
@@ -237,11 +309,22 @@ func durationEnv(key string, fallback time.Duration) (time.Duration, error) {
 	if value == "" {
 		return fallback, nil
 	}
-	parsed, err := time.ParseDuration(value)
+	parsed, err := parseDuration(value)
 	if err != nil {
 		return 0, fmt.Errorf("parse %s: %w", key, err)
 	}
 	return parsed, nil
+}
+
+func parseDuration(value string) (time.Duration, error) {
+	if strings.HasSuffix(value, "d") {
+		days, err := strconv.Atoi(strings.TrimSuffix(value, "d"))
+		if err != nil || days <= 0 {
+			return 0, fmt.Errorf("invalid day duration %q", value)
+		}
+		return time.Duration(days) * 24 * time.Hour, nil
+	}
+	return time.ParseDuration(value)
 }
 
 func intEnv(key string, fallback int) (int, error) {

@@ -9,30 +9,12 @@ import (
 	"amini/internal/domain"
 )
 
-type deviceResponse struct {
-	ID             string     `json:"id"`
-	UserID         string     `json:"user_id,omitempty"`
-	Name           string     `json:"name"`
-	PublicKey      string     `json:"public_key"`
-	KeyAlgorithm   string     `json:"key_algorithm"`
-	KeyFingerprint string     `json:"key_fingerprint"`
-	CreatedAt      time.Time  `json:"created_at"`
-	LastSeenAt     *time.Time `json:"last_seen_at,omitempty"`
-	RevokedAt      *time.Time `json:"revoked_at,omitempty"`
-	Current        bool       `json:"current,omitempty"`
+type registerDeviceKeyRequest struct {
+	PublicKey string `json:"pubkey"`
 }
 
-type deviceKeyResponse struct {
-	DeviceID     string `json:"device_id"`
-	PublicKey    string `json:"public_key"`
-	KeyAlgorithm string `json:"key_algorithm"`
-	Fingerprint  string `json:"fingerprint"`
-}
-
-type rotateDeviceKeyRequest struct {
-	Name         string `json:"name"`
-	PublicKey    string `json:"public_key"`
-	KeyAlgorithm string `json:"key_algorithm"`
+type renameDeviceRequest struct {
+	Name string `json:"name"`
 }
 
 func (s *Server) handleListDevices(w http.ResponseWriter, r *http.Request) {
@@ -42,29 +24,25 @@ func (s *Server) handleListDevices(w http.ResponseWriter, r *http.Request) {
 		writeInternalError(w, r, s.logger, "list devices", err)
 		return
 	}
-	items := make([]deviceResponse, 0, len(devices))
+	items := make([]map[string]any, 0, len(devices))
 	for _, device := range devices {
-		response := toDeviceResponse(device)
-		response.Current = device.ID == authContext.Device.ID
-		items = append(items, response)
+		items = append(items, toDeviceResponse(device, device.ID == authContext.Device.ID))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
-func (s *Server) handleRotateCurrentDeviceKey(w http.ResponseWriter, r *http.Request) {
-	var request rotateDeviceKeyRequest
+func (s *Server) handleRegisterDeviceKey(w http.ResponseWriter, r *http.Request) {
+	var request registerDeviceKeyRequest
 	if err := decodeJSON(w, r, &request, s.config.MaxJSONBodyBytes); err != nil {
 		writeDecodeError(w, r, err)
 		return
 	}
 	authContext := currentAuth(r)
-	device, err := s.devices.RotateCurrentDeviceKey(r.Context(), application.RotateDeviceKeyInput{
-		UserID:       authContext.User.ID,
-		DeviceID:     authContext.Device.ID,
-		Name:         request.Name,
-		PublicKey:    request.PublicKey,
-		KeyAlgorithm: request.KeyAlgorithm,
-		Security:     securityContext(r, s.config.TrustProxyHeaders),
+	device, err := s.devices.RegisterDeviceKey(r.Context(), application.RegisterDeviceKeyInput{
+		UserID:    authContext.User.ID,
+		DeviceID:  authContext.Device.ID,
+		PublicKey: request.PublicKey,
+		Security:  securityContext(r, s.config.TrustProxyHeaders),
 	})
 	if err != nil {
 		switch {
@@ -72,13 +50,35 @@ func (s *Server) handleRotateCurrentDeviceKey(w http.ResponseWriter, r *http.Req
 		case errors.Is(err, domain.ErrDeviceNotFound):
 			writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "device was not found")
 		default:
-			writeInternalError(w, r, s.logger, "rotate device key", err)
+			writeInternalError(w, r, s.logger, "register device key", err)
 		}
 		return
 	}
-	response := toDeviceResponse(device)
-	response.Current = true
-	writeJSON(w, http.StatusOK, map[string]any{"device": response})
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"device_id":   device.ID,
+		"fingerprint": device.Fingerprint,
+	})
+}
+
+func (s *Server) handleRenameDevice(w http.ResponseWriter, r *http.Request) {
+	var request renameDeviceRequest
+	if err := decodeJSON(w, r, &request, s.config.MaxJSONBodyBytes); err != nil {
+		writeDecodeError(w, r, err)
+		return
+	}
+	authContext := currentAuth(r)
+	device, err := s.devices.RenameDevice(r.Context(), authContext.User.ID, r.PathValue("deviceID"), request.Name, securityContext(r, s.config.TrustProxyHeaders))
+	if err != nil {
+		switch {
+		case writeValidationError(w, r, err):
+		case errors.Is(err, domain.ErrDeviceNotFound):
+			writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "device was not found")
+		default:
+			writeInternalError(w, r, s.logger, "rename device", err)
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, toDeviceResponse(device, device.ID == authContext.Device.ID))
 }
 
 func (s *Server) handleRevokeDevice(w http.ResponseWriter, r *http.Request) {
@@ -99,16 +99,23 @@ func (s *Server) handleRevokeDevice(w http.ResponseWriter, r *http.Request) {
 	writeNoContent(w)
 }
 
-func toDeviceResponse(device domain.Device) deviceResponse {
-	return deviceResponse{
-		ID:             device.ID,
-		UserID:         device.UserID,
-		Name:           device.Name,
-		PublicKey:      device.PublicKey,
-		KeyAlgorithm:   device.KeyAlgorithm,
-		KeyFingerprint: device.KeyFingerprint,
-		CreatedAt:      device.CreatedAt,
-		LastSeenAt:     device.LastSeenAt,
-		RevokedAt:      device.RevokedAt,
+func toDeviceResponse(device domain.Device, current bool) map[string]any {
+	return map[string]any{
+		"device_id":    device.ID,
+		"user_id":      device.UserID,
+		"name":         device.Name,
+		"pubkey":       device.PublicKey,
+		"fingerprint":  device.Fingerprint,
+		"created_at":   unixMillisHTTP(device.CreatedAt),
+		"last_seen_at": optionalUnixMillisHTTP(device.LastSeenAt),
+		"revoked_at":   optionalUnixMillisHTTP(device.RevokedAt),
+		"current":      current,
 	}
+}
+
+func optionalUnixMillisHTTP(value *time.Time) any {
+	if value == nil {
+		return nil
+	}
+	return unixMillisHTTP(*value)
 }

@@ -14,12 +14,11 @@ func validMessageInput() SendMessageInput {
 	return SendMessageInput{
 		ClientMsgID: uuid.NewString(),
 		Type:        "text",
-		Ciphertext:  base64.StdEncoding.EncodeToString([]byte("0123456789abcdef")),
+		Data:        base64.StdEncoding.EncodeToString([]byte("0123456789abcdef")),
 		IV:          base64.StdEncoding.EncodeToString([]byte("123456789012")),
 		Keys: []domain.MessageKeyInput{{
-			DeviceID:   uuid.NewString(),
-			WrappedKey: base64.StdEncoding.EncodeToString(make([]byte, 256)),
-			Algorithm:  "RSA-OAEP-SHA-256",
+			DeviceID: uuid.NewString(),
+			Key:      base64.StdEncoding.EncodeToString(make([]byte, 256)),
 		}},
 	}
 }
@@ -30,27 +29,27 @@ func TestValidateEncryptedMessageInputAcceptsValidEnvelope(t *testing.T) {
 	}
 }
 
-func TestValidateEncryptedMessageInputRejectsInvalidCiphertextAndIV(t *testing.T) {
+func TestValidateEncryptedMessageInputRejectsInvalidIV(t *testing.T) {
 	input := validMessageInput()
-	input.Ciphertext = base64.StdEncoding.EncodeToString([]byte("plain"))
+	input.Data = base64.StdEncoding.EncodeToString([]byte("plain"))
 	input.IV = base64.StdEncoding.EncodeToString([]byte("short"))
 	violations := validateEncryptedMessageInput(input)
 	fields := make(map[string]bool)
 	for _, violation := range violations {
 		fields[violation.Field] = true
 	}
-	if !fields["ciphertext"] || !fields["iv"] {
-		t.Fatalf("expected ciphertext and iv violations, got %#v", violations)
+	if !fields["iv"] {
+		t.Fatalf("expected iv violation, got %#v", violations)
 	}
 }
 
 func TestValidateEncryptedMessageInputRejectsOversizedEnvelope(t *testing.T) {
 	input := validMessageInput()
-	input.Ciphertext = base64.StdEncoding.EncodeToString(make([]byte, 16*1024))
+	input.Data = base64.StdEncoding.EncodeToString(make([]byte, 16*1024+1))
 	violations := validateEncryptedMessageInput(input)
 	found := false
 	for _, violation := range violations {
-		found = found || strings.Contains(violation.Reason, "16 KiB")
+		found = found || strings.Contains(violation.Reason, "too large")
 	}
 	if !found {
 		t.Fatalf("expected envelope size violation, got %#v", violations)
@@ -85,12 +84,12 @@ func TestBuildMessageDeviceEventsUsesDeviceSpecificPayloads(t *testing.T) {
 	stored := domain.StoredMessage{
 		Message: domain.Message{
 			ID: uuid.NewString(), ChatID: uuid.NewString(), SenderID: sender, SenderDeviceID: senderDevice,
-			ClientMsgID: uuid.NewString(), ChatSeq: 7, Type: "text", Ciphertext: "ciphertext", IV: "iv",
+			ClientMsgID: uuid.NewString(), Seq: 7, Type: "text", Data: "data", IV: "iv",
 		},
 		Keys: []domain.MessageKey{
-			{MessageID: "m", UserID: sender, DeviceID: senderDevice, WrappedKey: "sender-key", Algorithm: "RSA-OAEP-SHA-256"},
-			{MessageID: "m", UserID: sender, DeviceID: otherSenderDevice, WrappedKey: "other-sender-key", Algorithm: "RSA-OAEP-SHA-256"},
-			{MessageID: "m", UserID: recipient, DeviceID: recipientDevice, WrappedKey: "recipient-key", Algorithm: "RSA-OAEP-SHA-256"},
+			{MessageID: "m", UserID: sender, DeviceID: senderDevice, Key: "sender-key"},
+			{MessageID: "m", UserID: sender, DeviceID: otherSenderDevice, Key: "other-sender-key"},
+			{MessageID: "m", UserID: recipient, DeviceID: recipientDevice, Key: "recipient-key"},
 		},
 	}
 	events := buildMessageDeviceEvents(stored, sender, senderDevice)

@@ -4,13 +4,14 @@ import "encoding/json"
 
 type inboundEvent struct {
 	Type    string          `json:"type"`
-	Token   string          `json:"token,omitempty"`
+	ID      string          `json:"id,omitempty"`
 	Payload json.RawMessage `json:"payload,omitempty"`
 }
 
 type outgoingEvent struct {
 	Type    string `json:"type"`
-	Payload any    `json:"payload,omitempty"`
+	ID      string `json:"id"`
+	Payload any    `json:"payload"`
 }
 
 type errorPayload struct {
@@ -18,21 +19,24 @@ type errorPayload struct {
 	Message string `json:"message"`
 }
 
+type authPayload struct {
+	Token string `json:"token"`
+}
+
 type messagePayload struct {
 	ChatID      string              `json:"chat_id"`
 	To          string              `json:"to"`
 	ClientMsgID string              `json:"client_msg_id"`
 	Type        string              `json:"type"`
-	Ciphertext  string              `json:"ciphertext"`
+	Data        string              `json:"data"`
 	IV          string              `json:"iv"`
 	Keys        []messageKeyPayload `json:"keys"`
 	Mentions    []string            `json:"mentions"`
 }
 
 type messageKeyPayload struct {
-	DeviceID   string `json:"device_id"`
-	WrappedKey string `json:"wrapped_key"`
-	Algorithm  string `json:"algorithm"`
+	DeviceID string `json:"device_id"`
+	Key      string `json:"key"`
 }
 
 type ackPayload struct {
@@ -40,6 +44,14 @@ type ackPayload struct {
 }
 
 type readPayload struct {
-	ChatID  string `json:"chat_id"`
-	UpToSeq int64  `json:"up_to_seq"`
+	ChatID        string `json:"chat_id"`
+	UpToMessageID string `json:"up_to_message_id"`
+}
+
+type getPubkeyPayload struct {
+	UserID string `json:"user_id"`
+}
+
+type setPubkeyPayload struct {
+	PublicKey string `json:"pubkey"`
 }

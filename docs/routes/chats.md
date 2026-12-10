@@ -1,95 +1,46 @@
-# Chat routes
+# Groups, chats, files, push и key backup routes
 
-Все routes требуют `Authorization: Bearer <access_token>` и используют общий error contract с `X-Request-Id`.
+Все routes требуют Bearer token; время — Unix ms.
 
-## `POST /chats`
+## Groups
 
-Создаёт direct или group chat.
+- `POST /groups` — `{"name":"Team","member_ids":["uuid"]}` → `201 {"chat_id"}`; creator становится `owner`, лимит 50 участников.
+- `GET /groups` — список group chats текущего пользователя.
+- `GET /groups/{chat_id}` — group с active members.
+- `POST /groups/{chat_id}/members` — `{"user_id":"uuid","role":"member|admin"}`.
+- `DELETE /groups/{chat_id}/members/{user_id}` — исключить участника.
+- `PATCH /groups/{chat_id}/members/{user_id}` — `{"role":"member|admin"}`.
 
-Direct chat детерминирован парой пользователей: повторный запрос возвращает уже существующий chat без дубликата.
+Direct chats не создаются отдельным POST: они лениво создаются первым WebSocket message с `to`. Direct chat id — SHA-256 hex от lexicographically sorted user UUIDs через `:`.
 
-```json
-{
-  "type": "direct",
-  "user_id": "target-user-uuid"
-}
-```
+`GET /chats` — supplementary list всех активных чатов с `unread_count` и `notifications_muted`.
+`PATCH /chats/{chat_id}/notifications` — `{"muted":true|false}`; mention override обрабатывается notification logic.
 
-Group chat:
+## Files
 
-```json
-{
-  "type": "group",
-  "name": "Team",
-  "member_ids": ["user-uuid"]
-}
-```
+`POST /files` — multipart encrypted blob:
 
-Создатель группы становится `owner`. Лимит — 50 активных участников.
+- fields: `chat_id`, `declared_type`, `file`;
+- максимум 25 MiB по умолчанию (`FILE_MAX_BYTES`);
+- requester должен быть active chat member;
+- response `201 {"file_id","size"}`.
 
-Response `201 Created`:
+`GET /files/{file_id}` — stream `application/octet-stream` только active chat member. Сервер не видит plaintext и не логирует blob/path.
 
-```json
-{
-  "chat": {
-    "id": "chat-uuid",
-    "type": "group",
-    "title": "Team",
-    "created_by": "user-uuid",
-    "created_at": "2026-01-01T00:00:00Z",
-    "members": ["owner-uuid", "user-uuid"]
-  }
-}
-```
+## Web Push
 
-## `GET /chats`
-
-Возвращает активные чаты текущего пользователя:
+`POST /push/subscribe`:
 
 ```json
-{"items": [{"id": "chat-uuid", "type": "direct", "created_by": "user-uuid", "created_at": "2026-01-01T00:00:00Z"}]}
+{"endpoint":"https://push-service/...","keys":{"p256dh":"base64url","auth":"base64url"}}
 ```
 
-## `GET /chats/{chat_id}`
+Выполняет upsert subscription текущего device → `201 {"subscribed":true}`. `DELETE /push/subscribe` удаляет subscription текущего device. Endpoint является secret-bearing URL и не пишется в logs/audit.
 
-Возвращает chat вместе со списком активных участников. Для неучастника возвращается `404 RESOURCE_NOT_FOUND`.
+## Encrypted key backup
 
-## Membership management
+- `PUT /devices/{device_id}/key-backup` — `{"encrypted_blob":"base64"}`, replace/create;
+- `GET /me/key-backups` — `items[{device_id,encrypted_blob,created_at,updated_at}]`;
+- `DELETE /devices/{device_id}/key-backup` — удалить.
 
-### `POST /chats/{chat_id}/members`
-
-Добавляет участника в group chat:
-
-```json
-{"user_id": "user-uuid", "role": "member"}
-```
-
-`role` может быть `member` или `admin`; default — `member`.
-
-### `DELETE /chats/{chat_id}/members/{user_id}`
-
-Исключает участника из group chat.
-
-### `PATCH /chats/{chat_id}/members/{user_id}`
-
-Изменяет роль участника:
-
-```json
-{"role": "admin"}
-```
-
-## Правила доступа
-
-- управлять составом могут только `owner` и `admin`;
-- изменять роли может только `owner`;
-- нельзя изменить/исключить owner без прав owner;
-- admin не может исключить или изменить owner;
-- новый или повторно добавленный участник видит историю только от `visible_from_seq`;
-- исключённый участник не проходит membership authorization и не получает новые события чата;
-- изменения генерируют realtime/durable `group_updated` и записываются в audit log.
-
-## Ошибки
-
-- `403 ACCESS_DENIED` — роль участника не разрешает операцию;
-- `404 RESOURCE_NOT_FOUND` — chat/user не найден или пользователь не является активным участником;
-- `422 VALIDATION_ERROR` — неверный UUID, роль, тип чата или превышен лимит участников.
+Сервер хранит только opaque encrypted blob, не расшифровывает и не логирует его.

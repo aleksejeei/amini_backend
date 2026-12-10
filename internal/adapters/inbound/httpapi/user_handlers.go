@@ -6,31 +6,9 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
 
 	"amini/internal/domain"
 )
-
-type userResponse struct {
-	ID                   string    `json:"id"`
-	Username             string    `json:"username"`
-	Status               string    `json:"status"`
-	Role                 string    `json:"role"`
-	ConsentPolicyVersion string    `json:"consent_policy_version,omitempty"`
-	ConsentAt            time.Time `json:"consent_at,omitempty"`
-	CreatedAt            time.Time `json:"created_at"`
-}
-
-type publicUserResponse struct {
-	ID        string    `json:"id"`
-	Username  string    `json:"username"`
-	CreatedAt time.Time `json:"created_at"`
-}
-
-type usersListResponse struct {
-	Items      []publicUserResponse `json:"items"`
-	NextCursor string               `json:"next_cursor,omitempty"`
-}
 
 func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
 	query := strings.TrimSpace(r.URL.Query().Get("q"))
@@ -42,8 +20,8 @@ func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
 	limit := 50
 	if rawLimit := r.URL.Query().Get("limit"); rawLimit != "" {
 		parsed, err := strconv.Atoi(rawLimit)
-		if err != nil || parsed < 1 || parsed > 100 {
-			writeValidationFailure(w, r, domain.NewValidationError("limit", "must be an integer between 1 and 100"))
+		if err != nil || parsed < 1 || parsed > 50 {
+			writeValidationFailure(w, r, domain.NewValidationError("limit", "must be an integer between 1 and 50"))
 			return
 		}
 		limit = parsed
@@ -71,15 +49,16 @@ func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
 		nextCursor = base64.RawURLEncoding.EncodeToString([]byte(last.UsernameNormalized))
 		users = users[:limit]
 	}
-	items := make([]publicUserResponse, 0, len(users))
+	items := make([]map[string]any, 0, len(users))
 	for _, user := range users {
-		items = append(items, publicUserResponse{ID: user.ID, Username: user.Username, CreatedAt: user.CreatedAt})
+		items = append(items, map[string]any{
+			"id":         user.ID,
+			"username":   user.Username,
+			"online":     user.Online,
+			"created_at": unixMillisHTTP(user.CreatedAt),
+		})
 	}
-	writeJSON(w, http.StatusOK, usersListResponse{Items: items, NextCursor: nextCursor})
-}
-
-func (s *Server) handleGetMe(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"user": toUserResponse(currentAuth(r).User)})
+	writeJSON(w, http.StatusOK, map[string]any{"items": items, "next_cursor": nextCursor})
 }
 
 func (s *Server) handleGetUserKeys(w http.ResponseWriter, r *http.Request) {
@@ -94,16 +73,15 @@ func (s *Server) handleGetUserKeys(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	items := make([]deviceKeyResponse, 0, len(devices))
+	items := make([]map[string]any, 0, len(devices))
 	for _, device := range devices {
-		items = append(items, deviceKeyResponse{
-			DeviceID:     device.ID,
-			PublicKey:    device.PublicKey,
-			KeyAlgorithm: device.KeyAlgorithm,
-			Fingerprint:  device.KeyFingerprint,
+		items = append(items, map[string]any{
+			"device_id":   device.ID,
+			"pubkey":      device.PublicKey,
+			"fingerprint": device.Fingerprint,
 		})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+	writeJSON(w, http.StatusOK, map[string]any{"user_id": r.PathValue("userID"), "devices": items})
 }
 
 func validUsernamePrefix(value string) bool {
@@ -114,16 +92,4 @@ func validUsernamePrefix(value string) bool {
 		return false
 	}
 	return len(value) <= 50
-}
-
-func toUserResponse(user domain.User) userResponse {
-	return userResponse{
-		ID:                   user.ID,
-		Username:             user.Username,
-		Status:               string(user.Status),
-		Role:                 string(user.Role),
-		ConsentPolicyVersion: user.ConsentPolicyVersion,
-		ConsentAt:            user.ConsentAt,
-		CreatedAt:            user.CreatedAt,
-	}
 }

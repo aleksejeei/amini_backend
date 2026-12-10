@@ -1,83 +1,35 @@
-# WebSocket API
+# WebSocket protocol v1.1
 
-Endpoint: `GET /ws`.
+Endpoint: `GET /ws`. JWT в URL/query запрещён. Первое сообщение обязано быть `auth` в течение `WS_AUTH_TIMEOUT`.
 
-JWT запрещено передавать в URL/query. Если `?token=` присутствует, сервер отклоняет handshake. Проверка `Origin` выполняется по server allowlist.
-
-## Authentication
-
-Первое событие после upgrade должно быть отправлено в течение `WS_AUTH_TIMEOUT` (по умолчанию 5 секунд):
+Единый envelope всегда содержит три поля:
 
 ```json
-{"type": "auth", "token": "ACCESS_TOKEN"}
+{"type":"message","id":"client-correlation-id","payload":{}}
 ```
 
-Успешный ответ:
+Для server-initiated events сервер генерирует `id`. В прямом ответе или `error` сервер возвращает correlation `id` входящего события.
 
-```json
-{
-  "type": "auth_ok",
-  "payload": {
-    "user_id": "uuid",
-    "device_id": "uuid",
-    "session_id": "uuid",
-    "last_sync_seq": 0,
-    "online": ["user-uuid"]
-  }
-}
-```
+## Client → server
 
-До `auth_ok` остальные события не принимаются. Недействительный token закрывает соединение кодом `4401`, malformed first event — `4400`.
+- `auth`, `reauth` — `{"token":"access-token"}`;
+- `message` — `{"client_msg_id":"uuid","to":"user-uuid" или "chat_id":"...","type":"text|file","data":"base64","iv":"base64-12-bytes","keys":[{"device_id":"uuid","key":"base64"}],"mentions":["user-uuid"]}`;
+- `ack` — `{"message_id":"uuid"}`;
+- `read` — `{"chat_id":"...","up_to_message_id":"uuid"}`;
+- `get_pubkey` — `{"user_id":"uuid"}`;
+- `set_pubkey` — `{"pubkey":"base64-spki"}`;
+- `online_list`, `ping`.
 
-За 60 секунд до истечения access token сервер отправляет `token_expiring`. После REST refresh клиент отправляет:
+## Server → client
 
-```json
-{"type": "reauth", "token": "NEW_ACCESS_TOKEN"}
-```
+- `auth_ok` — `user_id`, `device_id`, `session_id`, `last_seq`, `online_list`;
+- `token_expiring` — `expires_at` Unix ms, `expires_in` seconds; client должен refresh и отправить `reauth`;
+- `message_saved` — `client_msg_id`, `message_id`, `chat_id`, `seq`, `created_at`, `status`, `duplicate`;
+- `message` / `message_sync` — encrypted payload с device-specific `key`;
+- `status_update` — `message_id`, `chat_id`, `status`, `by`, `at`;
+- `presence` — `{"user_id":"uuid","online":true|false}`; offline имеет 10-second debounce;
+- `online_list` — `{"user_ids":["uuid"]}`;
+- `pubkey` — `{"user_id":"uuid","devices":[{"device_id","pubkey","fingerprint"}]}`;
+- `pubkey_saved`, `group_updated`, `unread_update`, `device_event`, `pong`, `error`.
 
-## Отправка сообщения
-
-```json
-{
-  "type": "message",
-  "payload": {
-    "chat_id": "uuid",
-    "client_msg_id": "uuid",
-    "type": "text",
-    "ciphertext": "BASE64",
-    "iv": "BASE64_12_BYTES",
-    "keys": [{"device_id": "uuid", "wrapped_key": "BASE64", "algorithm": "RSA-OAEP-SHA-256"}],
-    "mentions": []
-  }
-}
-```
-
-После сохранения текущее устройство отправителя получает `message_saved`. Остальные устройства отправителя получают `message_sync`, устройства получателя — `message`. Каждое realtime-сообщение содержит только wrapped key целевого устройства.
-
-## Доставка и прочтение
-
-Получатель подтверждает доставку:
-
-```json
-{"type": "ack", "payload": {"message_id": "uuid"}}
-```
-
-Read-up-to:
-
-```json
-{"type": "read", "payload": {"chat_id": "uuid", "up_to_seq": 42}}
-```
-
-Отправителю приходит `status_update` с `delivered` или `read`.
-
-## Presence
-
-После подключения сервер рассылает `presence` events. Offline event задерживается на 10 секунд против мерцания. Текущий список можно запросить событием `online_list`.
-
-## Errors
-
-Ошибки после auth возвращаются как sanitized events без SQL/internal details:
-
-```json
-{"type": "error", "payload": {"code": "MESSAGE_REJECTED", "message": "..."}}
-```
+Rate limit — 30 message events/minute per user across connections; превышение закрывает текущее соединение с code `4429`. Auth errors — `4401`, malformed first event — `4400`, forbidden lifecycle transition — `4403`.

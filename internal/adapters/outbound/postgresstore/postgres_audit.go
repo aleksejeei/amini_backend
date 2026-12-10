@@ -70,7 +70,7 @@ func (s *Store) AppendAuditEvent(ctx context.Context, input domain.AuditEventInp
 			object_type, object_id, result, source_ip, user_agent, request_id,
 			metadata, previous_hash, entry_hash
 		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13, $14)
+		VALUES ($1, $2, $3::uuid, $4::uuid, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13, $14)
 	`,
 		sequence,
 		occurredAt,

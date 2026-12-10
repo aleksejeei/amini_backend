@@ -35,8 +35,8 @@ services:
       DATABASE_URL: "postgres://${POSTGRES_USER:-amini}:${POSTGRES_PASSWORD:-amini}@postgres:5432/${POSTGRES_DB:-amini}?sslmode=disable"
       JWT_SECRET: ${JWT_SECRET:-amini-local-development-secret-0123456789}
       ACCESS_TTL: ${ACCESS_TTL:-15m}
-      SESSION_IDLE_TTL: ${SESSION_IDLE_TTL:-8h}
-      SESSION_ABSOLUTE_TTL: ${SESSION_ABSOLUTE_TTL:-12h}
+      REFRESH_TTL: ${REFRESH_TTL:-336h}
+      SESSION_ABSOLUTE_TTL: ${SESSION_ABSOLUTE_TTL:-720h}
       ARGON2_MEMORY_KIB: ${ARGON2_MEMORY_KIB:-65536}
       ARGON2_ITERATIONS: ${ARGON2_ITERATIONS:-3}
       ARGON2_PARALLELISM: ${ARGON2_PARALLELISM:-2}
@@ -58,6 +58,14 @@ services:
       MESSAGE_RETENTION: ${MESSAGE_RETENTION:-8760h}
       DEVICE_EVENT_RETENTION: ${DEVICE_EVENT_RETENTION:-720h}
       SESSION_RETENTION_GRACE: ${SESSION_RETENTION_GRACE:-720h}
+      FILE_STORAGE_DIR: ${FILE_STORAGE_DIR:-/data/files}
+      FILE_MAX_BYTES: ${FILE_MAX_BYTES:-26214400}
+      FILE_RETENTION: ${FILE_RETENTION:-720h}
+      KEY_BACKUP_MAX_BYTES: ${KEY_BACKUP_MAX_BYTES:-65536}
+      PUSH_ENABLED: ${PUSH_ENABLED:-false}
+      VAPID_PUBLIC_KEY: ${VAPID_PUBLIC_KEY:-}
+      VAPID_PRIVATE_KEY: ${VAPID_PRIVATE_KEY:-}
+      VAPID_SUBJECT: ${VAPID_SUBJECT:-}
     ports:
       - "127.0.0.1:${HTTP_PORT:-8080}:8080"
     networks:
@@ -65,6 +73,8 @@ services:
     read_only: true
     tmpfs:
       - /tmp
+    volumes:
+      - amini-files:/data/files
     cap_drop:
       - ALL
     security_opt:
@@ -109,6 +119,7 @@ services:
 
 volumes:
   amini-postgres-data:
+  amini-files:
   amini-caddy-data:
   amini-caddy-config:
 

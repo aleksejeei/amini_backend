@@ -72,7 +72,7 @@ func TestValidateRSAPublicKey(t *testing.T) {
 		t.Fatalf("marshal public key: %v", err)
 	}
 	encoded := base64.StdEncoding.EncodeToString(der)
-	fingerprint, err := validateRSAPublicKey(encoded, "RSA-OAEP-SHA-256")
+	fingerprint, err := validateRSAPublicKey(encoded)
 	if err != nil {
 		t.Fatalf("expected public key to be valid: %v", err)
 	}
@@ -80,10 +80,10 @@ func TestValidateRSAPublicKey(t *testing.T) {
 		t.Fatalf("expected sha256 fingerprint hex length 64, got %d", len(fingerprint))
 	}
 
-	if _, err := validateRSAPublicKey(encoded, "RSA-OAEP"); err == nil {
-		t.Fatalf("expected wrong algorithm to be rejected")
+	if _, err := validateRSAPublicKey(base64.StdEncoding.EncodeToString([]byte("bad"))); err == nil {
+		t.Fatalf("expected malformed DER key to be rejected")
 	}
-	if _, err := validateRSAPublicKey("not-base64", "RSA-OAEP-SHA-256"); err == nil {
+	if _, err := validateRSAPublicKey("not-base64"); err == nil {
 		t.Fatalf("expected malformed public key to be rejected")
 	}
 }

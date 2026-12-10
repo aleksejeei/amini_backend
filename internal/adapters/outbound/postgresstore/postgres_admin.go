@@ -14,7 +14,7 @@ import (
 )
 
 func (s *Store) ListUsersAdmin(ctx context.Context, limit int) ([]domain.AdminUser, error) {
-	rows, err := s.pool.Query(ctx, `SELECT id,username,username_normalized,status,role,consent_policy_version,consent_at,created_at,updated_at,deleted_at FROM users ORDER BY created_at DESC LIMIT $1`, limit)
+	rows, err := s.pool.Query(ctx, `SELECT id::text,username,username_normalized,status,role,consent_policy_version,consent_at,created_at,updated_at,deleted_at FROM users ORDER BY created_at DESC LIMIT $1`, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -38,7 +38,7 @@ func (s *Store) SetUserStatus(ctx context.Context, userID string, status domain.
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	tag, err := tx.Exec(ctx, `UPDATE users SET status=$2,updated_at=now() WHERE id=$1`, userID, string(status))
+	tag, err := tx.Exec(ctx, `UPDATE users SET status=$2,updated_at=now() WHERE id=$1::uuid`, userID, string(status))
 	if err != nil {
 		return err
 	}
@@ -112,7 +112,7 @@ func (s *Store) ListAuditEvents(ctx context.Context, filter domain.AuditFilter) 
 }
 
 func (s *Store) VerifyAuditChain(ctx context.Context) (bool, int64, error) {
-	rows, err := s.pool.Query(ctx, `SELECT entry_sequence,occurred_at,actor_user_id,actor_device_id,event_type,coalesce(object_type,''),coalesce(object_id,''),result,coalesce(source_ip,''),coalesce(user_agent,''),coalesce(request_id,''),metadata,previous_hash,entry_hash FROM audit_log ORDER BY entry_sequence`)
+	rows, err := s.pool.Query(ctx, `SELECT entry_sequence,occurred_at,actor_user_id::text,actor_device_id::text,event_type,coalesce(object_type,''),coalesce(object_id,''),result,coalesce(source_ip,''),coalesce(user_agent,''),coalesce(request_id,''),metadata,previous_hash,entry_hash FROM audit_log ORDER BY entry_sequence`)
 	if err != nil {
 		return false, 0, err
 	}

@@ -23,9 +23,9 @@ func scanMessage(scanner rowScanner) (domain.Message, error) {
 		&message.SenderID,
 		&message.SenderDeviceID,
 		&message.ClientMsgID,
-		&message.ChatSeq,
+		&message.Seq,
 		&message.Type,
-		&message.Ciphertext,
+		&message.Data,
 		&message.IV,
 		&mentions,
 		&message.CreatedAt,
@@ -34,13 +34,14 @@ func scanMessage(scanner rowScanner) (domain.Message, error) {
 	return message, err
 }
 
-const messageColumns = `id, chat_id, sender_id, sender_device_id, client_msg_id, chat_seq, type, ciphertext, iv, mentions, created_at`
+const messageColumns = `id::text, chat_id, sender_id::text, sender_device_id::text, client_msg_id::text, seq, type, data, iv, mentions, created_at`
+const aliasedMessageColumns = `m.id::text, m.chat_id, m.sender_id::text, m.sender_device_id::text, m.client_msg_id::text, m.seq, m.type, m.data, m.iv, m.mentions, m.created_at`
 
 func (s *Store) SaveEncryptedMessage(ctx context.Context, input domain.NewMessageRecord, eventFactories ...domain.MessageEventFactory) (domain.StoredMessage, bool, error) {
 	if existing, found, err := s.getMessageByClientID(ctx, input.SenderDeviceID, input.ClientMsgID); err != nil {
 		return domain.StoredMessage{}, false, err
 	} else if found {
-		if sameEncryptedMessage(existing.Message, input) {
+		if sameEncryptedMessage(existing, input) {
 			return existing, true, nil
 		}
 		return domain.StoredMessage{}, false, domain.ErrConflict
@@ -55,7 +56,7 @@ func (s *Store) SaveEncryptedMessage(ctx context.Context, input domain.NewMessag
 	var memberCount int
 	if err := tx.QueryRow(ctx, `
 		SELECT count(*) FROM chat_members
-		WHERE chat_id = $1 AND user_id = $2 AND left_at IS NULL
+		WHERE chat_id = $1 AND user_id = $2::uuid AND left_at IS NULL
 	`, input.ChatID, input.SenderID).Scan(&memberCount); err != nil {
 		return domain.StoredMessage{}, false, fmt.Errorf("check sender membership: %w", err)
 	}
@@ -63,27 +64,17 @@ func (s *Store) SaveEncryptedMessage(ctx context.Context, input domain.NewMessag
 		return domain.StoredMessage{}, false, domain.ErrNotChatMember
 	}
 
-	var chatSeq int64
-	if err := tx.QueryRow(ctx, `
-		UPDATE chat_counters
-		SET last_seq = last_seq + 1
-		WHERE chat_id = $1
-		RETURNING last_seq
-	`, input.ChatID).Scan(&chatSeq); err != nil {
-		return domain.StoredMessage{}, false, fmt.Errorf("allocate chat sequence: %w", err)
-	}
-
 	message, err := scanMessage(tx.QueryRow(ctx, `
-		INSERT INTO messages (id, chat_id, sender_id, sender_device_id, client_msg_id, chat_seq, type, ciphertext, iv, mentions, created_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11)
+		INSERT INTO messages (id, chat_id, sender_id, sender_device_id, client_msg_id, type, data, iv, mentions, created_at)
+		VALUES ($1::uuid,$2,$3::uuid,$4::uuid,$5::uuid,$6,$7,$8,$9::jsonb,$10)
 		RETURNING `+messageColumns,
 		input.ID, input.ChatID, input.SenderID, input.SenderDeviceID, input.ClientMsgID,
-		chatSeq, input.Type, input.Ciphertext, input.IV, string(input.Mentions), input.CreatedAt,
+		input.Type, input.Data, input.IV, string(input.Mentions), input.CreatedAt,
 	))
 	if err != nil {
 		if isUniqueViolation(err) {
 			_ = tx.Rollback(ctx)
-			if existing, found, lookupErr := s.getMessageByClientID(ctx, input.SenderDeviceID, input.ClientMsgID); lookupErr == nil && found && sameEncryptedMessage(existing.Message, input) {
+			if existing, found, lookupErr := s.getMessageByClientID(ctx, input.SenderDeviceID, input.ClientMsgID); lookupErr == nil && found && sameEncryptedMessage(existing, input) {
 				return existing, true, nil
 			}
 			return domain.StoredMessage{}, false, domain.ErrConflict
@@ -94,16 +85,16 @@ func (s *Store) SaveEncryptedMessage(ctx context.Context, input domain.NewMessag
 	keys := make([]domain.MessageKey, 0, len(input.Keys))
 	for _, key := range input.Keys {
 		var userID string
-		if err := tx.QueryRow(ctx, `SELECT user_id FROM devices WHERE id = $1 AND revoked_at IS NULL`, key.DeviceID).Scan(&userID); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT user_id::text FROM devices WHERE id = $1::uuid AND revoked_at IS NULL`, key.DeviceID).Scan(&userID); err != nil {
 			return domain.StoredMessage{}, false, fmt.Errorf("resolve key device: %w", err)
 		}
 		var inserted domain.MessageKey
 		if err := tx.QueryRow(ctx, `
-			INSERT INTO message_keys (message_id, device_id, user_id, wrapped_key, algorithm, created_at)
-			VALUES ($1,$2,$3,$4,$5,$6)
-			RETURNING message_id, device_id, user_id, wrapped_key, algorithm, created_at
-		`, message.ID, key.DeviceID, userID, key.WrappedKey, key.Algorithm, input.CreatedAt).Scan(
-			&inserted.MessageID, &inserted.DeviceID, &inserted.UserID, &inserted.WrappedKey, &inserted.Algorithm, &inserted.CreatedAt,
+			INSERT INTO message_keys (message_id, device_id, user_id, key, algorithm, created_at)
+			VALUES ($1::uuid,$2::uuid,$3::uuid,$4,$5,$6)
+			RETURNING message_id::text, device_id::text, user_id::text, key, algorithm, created_at
+		`, message.ID, key.DeviceID, userID, key.Key, "RSA-OAEP-SHA-256", input.CreatedAt).Scan(
+			&inserted.MessageID, &inserted.DeviceID, &inserted.UserID, &inserted.Key, &inserted.Algorithm, &inserted.CreatedAt,
 		); err != nil {
 			return domain.StoredMessage{}, false, fmt.Errorf("insert message key: %w", err)
 		}
@@ -116,7 +107,7 @@ func (s *Store) SaveEncryptedMessage(ctx context.Context, input domain.NewMessag
 		}
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO message_statuses (message_id, user_id, status, updated_at)
-			VALUES ($1,$2,'sent',$3)
+			VALUES ($1::uuid,$2::uuid,'sent',$3)
 			ON CONFLICT (message_id, user_id) DO NOTHING
 		`, message.ID, participantID, input.CreatedAt); err != nil {
 			return domain.StoredMessage{}, false, fmt.Errorf("insert message status: %w", err)
@@ -141,13 +132,29 @@ func (s *Store) SaveEncryptedMessage(ctx context.Context, input domain.NewMessag
 	return stored, false, nil
 }
 
-func sameEncryptedMessage(message domain.Message, input domain.NewMessageRecord) bool {
-	return message.ChatID == input.ChatID &&
-		message.SenderID == input.SenderID &&
-		message.Type == input.Type &&
-		message.Ciphertext == input.Ciphertext &&
-		message.IV == input.IV &&
-		sameJSONValue(message.Mentions, input.Mentions)
+func sameEncryptedMessage(stored domain.StoredMessage, input domain.NewMessageRecord) bool {
+	message := stored.Message
+	if message.ChatID != input.ChatID ||
+		message.SenderID != input.SenderID ||
+		message.Type != input.Type ||
+		message.Data != input.Data ||
+		message.IV != input.IV ||
+		!sameJSONValue(message.Mentions, input.Mentions) {
+		return false
+	}
+	if len(stored.Keys) != len(input.Keys) {
+		return false
+	}
+	existing := make(map[string]string, len(stored.Keys))
+	for _, key := range stored.Keys {
+		existing[key.DeviceID] = key.Key
+	}
+	for _, key := range input.Keys {
+		if existing[key.DeviceID] != key.Key {
+			return false
+		}
+	}
+	return true
 }
 
 func sameJSONValue(left, right json.RawMessage) bool {
@@ -163,7 +170,7 @@ func (s *Store) getMessageByClientID(ctx context.Context, senderDeviceID, client
 	message, err := scanMessage(s.pool.QueryRow(ctx, `
 		SELECT `+messageColumns+`
 		FROM messages
-		WHERE sender_device_id = $1 AND client_msg_id = $2
+		WHERE sender_device_id = $1::uuid AND client_msg_id = $2::uuid
 	`, senderDeviceID, clientMessageID))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -180,9 +187,9 @@ func (s *Store) getMessageByClientID(ctx context.Context, senderDeviceID, client
 
 func (s *Store) listMessageKeys(ctx context.Context, messageID string) ([]domain.MessageKey, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT message_id, device_id, user_id, wrapped_key, algorithm, created_at
+		SELECT message_id::text, device_id::text, user_id::text, key, algorithm, created_at
 		FROM message_keys
-		WHERE message_id = $1
+		WHERE message_id = $1::uuid
 		ORDER BY device_id
 	`, messageID)
 	if err != nil {
@@ -192,7 +199,7 @@ func (s *Store) listMessageKeys(ctx context.Context, messageID string) ([]domain
 	keys := make([]domain.MessageKey, 0)
 	for rows.Next() {
 		var key domain.MessageKey
-		if err := rows.Scan(&key.MessageID, &key.DeviceID, &key.UserID, &key.WrappedKey, &key.Algorithm, &key.CreatedAt); err != nil {
+		if err := rows.Scan(&key.MessageID, &key.DeviceID, &key.UserID, &key.Key, &key.Algorithm, &key.CreatedAt); err != nil {
 			return nil, fmt.Errorf("scan message key: %w", err)
 		}
 		keys = append(keys, key)
@@ -205,11 +212,19 @@ func (s *Store) ListMessages(ctx context.Context, filter domain.MessageHistoryFi
 		return nil, err
 	}
 
-	where := []string{"m.chat_id = $1", "m.chat_seq > $2"}
-	args := []any{filter.ChatID, filter.AfterSeq}
+	args := []any{filter.ChatID, filter.UserID, filter.DeviceID}
+	where := []string{
+		"m.chat_id = $1",
+		"m.seq >= (SELECT visible_from_seq FROM chat_members WHERE chat_id = m.chat_id AND user_id = $2::uuid AND left_at IS NULL)",
+	}
+	if filter.BeforeCreatedAt != nil {
+		args = append(args, *filter.BeforeCreatedAt, filter.BeforeID)
+		timeArg, idArg := len(args)-1, len(args)
+		where = append(where, fmt.Sprintf("(m.created_at < $%d OR (m.created_at = $%d AND m.id < $%d::uuid))", timeArg, timeArg, idArg))
+	}
 	if filter.SenderID != "" {
 		args = append(args, filter.SenderID)
-		where = append(where, fmt.Sprintf("m.sender_id = $%d", len(args)))
+		where = append(where, fmt.Sprintf("m.sender_id = $%d::uuid", len(args)))
 	}
 	if filter.Type != "" {
 		args = append(args, filter.Type)
@@ -223,19 +238,25 @@ func (s *Store) ListMessages(ctx context.Context, filter domain.MessageHistoryFi
 		args = append(args, *filter.CreatedUntil)
 		where = append(where, fmt.Sprintf("m.created_at <= $%d", len(args)))
 	}
-	args = append(args, filter.DeviceID, filter.UserID, filter.Limit)
-	deviceArg, userArg, limitArg := len(args)-2, len(args)-1, len(args)
-	where = append(where, fmt.Sprintf("m.chat_seq >= (SELECT visible_from_seq FROM chat_members WHERE chat_id = m.chat_id AND user_id = $%d AND left_at IS NULL)", userArg))
+	args = append(args, filter.Limit)
+	limitArg := len(args)
 
 	query := `
-		SELECT m.` + strings.ReplaceAll(messageColumns, ", ", ", m.") + `,
-		       mk.message_id, mk.device_id, mk.user_id, mk.wrapped_key, mk.algorithm, mk.created_at,
-		       ms.message_id, ms.user_id, ms.status, ms.delivered_at, ms.read_at, ms.updated_at
+		SELECT ` + aliasedMessageColumns + `,
+		       mk.message_id::text, mk.device_id::text, mk.user_id::text, mk.key, mk.algorithm, mk.created_at,
+		       COALESCE((
+		           SELECT CASE
+		               WHEN bool_or(ms.status = 'read') THEN 'read'
+		               WHEN bool_or(ms.status = 'delivered') THEN 'delivered'
+		               ELSE 'sent'
+		           END
+		           FROM message_statuses ms
+		           WHERE ms.message_id = m.id AND ms.user_id <> m.sender_id
+		       ), 'sent') AS aggregate_status
 		FROM messages m
-		LEFT JOIN message_keys mk ON mk.message_id = m.id AND mk.device_id = $` + fmt.Sprint(deviceArg) + `
-		LEFT JOIN message_statuses ms ON ms.message_id = m.id AND ms.user_id = $` + fmt.Sprint(userArg) + `
+		LEFT JOIN message_keys mk ON mk.message_id = m.id AND mk.device_id = $3::uuid
 		WHERE ` + strings.Join(where, " AND ") + `
-		ORDER BY m.chat_seq ASC
+		ORDER BY m.created_at DESC, m.id DESC
 		LIMIT $` + fmt.Sprint(limitArg)
 
 	rows, err := s.pool.Query(ctx, query, args...)
@@ -258,67 +279,54 @@ func (s *Store) ListMessages(ctx context.Context, filter domain.MessageHistoryFi
 func scanDeviceMessage(scanner rowScanner) (domain.DeviceMessage, error) {
 	var item domain.DeviceMessage
 	var mentions []byte
-	var keyID, keyDeviceID, keyUserID, wrappedKey, keyAlgorithm *string
+	var keyID, keyDeviceID, keyUserID, messageKey, keyAlgorithm *string
 	var keyCreatedAt *time.Time
-	var statusMessageID, statusUserID, statusValue *string
-	var deliveredAt, readAt, statusUpdatedAt *time.Time
+	var aggregateStatus string
 	err := scanner.Scan(
 		&item.Message.ID, &item.Message.ChatID, &item.Message.SenderID, &item.Message.SenderDeviceID,
-		&item.Message.ClientMsgID, &item.Message.ChatSeq, &item.Message.Type, &item.Message.Ciphertext,
+		&item.Message.ClientMsgID, &item.Message.Seq, &item.Message.Type, &item.Message.Data,
 		&item.Message.IV, &mentions, &item.Message.CreatedAt,
-		&keyID, &keyDeviceID, &keyUserID, &wrappedKey, &keyAlgorithm, &keyCreatedAt,
-		&statusMessageID, &statusUserID, &statusValue, &deliveredAt, &readAt, &statusUpdatedAt,
+		&keyID, &keyDeviceID, &keyUserID, &messageKey, &keyAlgorithm, &keyCreatedAt,
+		&aggregateStatus,
 	)
 	if err != nil {
 		return domain.DeviceMessage{}, fmt.Errorf("scan device message: %w", err)
 	}
 	item.Message.Mentions = json.RawMessage(mentions)
 	if keyID != nil {
-		item.Key = &domain.MessageKey{MessageID: *keyID, DeviceID: *keyDeviceID, UserID: *keyUserID, WrappedKey: *wrappedKey, Algorithm: *keyAlgorithm, CreatedAt: *keyCreatedAt}
+		item.Key = &domain.MessageKey{MessageID: *keyID, DeviceID: *keyDeviceID, UserID: *keyUserID, Key: *messageKey, Algorithm: *keyAlgorithm, CreatedAt: *keyCreatedAt}
 	}
-	if statusMessageID != nil {
-		item.Status = &domain.MessageReceipt{MessageID: *statusMessageID, UserID: *statusUserID, Status: domain.MessageStatus(*statusValue), DeliveredAt: deliveredAt, ReadAt: readAt, UpdatedAt: *statusUpdatedAt}
-	}
+	item.Status = domain.MessageStatus(aggregateStatus)
 	return item, nil
 }
 
 func (s *Store) GetDeviceMessage(ctx context.Context, messageID, userID, deviceID string) (domain.DeviceMessage, error) {
-	items, err := s.listMessagesWhere(ctx, `m.id = $1`, userID, deviceID, messageID)
+	row := s.pool.QueryRow(ctx, `
+		SELECT `+aliasedMessageColumns+`,
+		       mk.message_id::text, mk.device_id::text, mk.user_id::text, mk.key, mk.algorithm, mk.created_at,
+		       COALESCE((
+		           SELECT CASE
+		               WHEN bool_or(ms.status = 'read') THEN 'read'
+		               WHEN bool_or(ms.status = 'delivered') THEN 'delivered'
+		               ELSE 'sent'
+		           END
+		           FROM message_statuses ms
+		           WHERE ms.message_id = m.id AND ms.user_id <> m.sender_id
+		       ), 'sent') AS aggregate_status
+		FROM messages m
+		JOIN chat_members cm ON cm.chat_id = m.chat_id AND cm.user_id = $2::uuid AND cm.left_at IS NULL
+		LEFT JOIN message_keys mk ON mk.message_id = m.id AND mk.device_id = $3::uuid
+		WHERE m.id = $1::uuid AND m.seq >= cm.visible_from_seq
+		LIMIT 1
+	`, messageID, userID, deviceID)
+	item, err := scanDeviceMessage(row)
 	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.DeviceMessage{}, domain.ErrMessageNotFound
+		}
 		return domain.DeviceMessage{}, err
 	}
-	if len(items) == 0 {
-		return domain.DeviceMessage{}, domain.ErrMessageNotFound
-	}
-	return items[0], nil
-}
-
-func (s *Store) listMessagesWhere(ctx context.Context, condition, userID, deviceID string, values ...any) ([]domain.DeviceMessage, error) {
-	args := append([]any{}, values...)
-	args = append(args, deviceID, userID)
-	deviceArg, userArg := len(args)-1, len(args)
-	query := `
-		SELECT m.` + strings.ReplaceAll(messageColumns, ", ", ", m.") + `,
-		       mk.message_id, mk.device_id, mk.user_id, mk.wrapped_key, mk.algorithm, mk.created_at,
-		       ms.message_id, ms.user_id, ms.status, ms.delivered_at, ms.read_at, ms.updated_at
-		FROM messages m
-		LEFT JOIN message_keys mk ON mk.message_id = m.id AND mk.device_id = $` + fmt.Sprint(deviceArg) + `
-		LEFT JOIN message_statuses ms ON ms.message_id = m.id AND ms.user_id = $` + fmt.Sprint(userArg) + `
-		WHERE ` + condition + ` LIMIT 1`
-	rows, err := s.pool.Query(ctx, query, args...)
-	if err != nil {
-		return nil, fmt.Errorf("get device message: %w", err)
-	}
-	defer rows.Close()
-	items := make([]domain.DeviceMessage, 0, 1)
-	for rows.Next() {
-		item, err := scanDeviceMessage(rows)
-		if err != nil {
-			return nil, err
-		}
-		items = append(items, item)
-	}
-	return items, rows.Err()
+	return item, nil
 }
 
 func (s *Store) MarkMessageDelivered(ctx context.Context, input domain.MessageReceiptInput) (domain.MessageReceipt, error) {
@@ -326,12 +334,12 @@ func (s *Store) MarkMessageDelivered(ctx context.Context, input domain.MessageRe
 	var status string
 	err := s.pool.QueryRow(ctx, `
 		INSERT INTO message_statuses (message_id, user_id, status, delivered_at, updated_at)
-		VALUES ($1,$2,'delivered',$3,$3)
+		VALUES ($1::uuid,$2::uuid,'delivered',$3,$3)
 		ON CONFLICT (message_id, user_id) DO UPDATE SET
 			status = CASE WHEN message_statuses.status = 'read' THEN 'read' ELSE 'delivered' END,
 			delivered_at = COALESCE(message_statuses.delivered_at, EXCLUDED.delivered_at),
 			updated_at = EXCLUDED.updated_at
-		RETURNING message_id, user_id, status, delivered_at, read_at, updated_at
+		RETURNING message_id::text, user_id::text, status, delivered_at, read_at, updated_at
 	`, input.MessageID, input.UserID, input.At).Scan(&receipt.MessageID, &receipt.UserID, &status, &receipt.DeliveredAt, &receipt.ReadAt, &receipt.UpdatedAt)
 	if err != nil {
 		return domain.MessageReceipt{}, fmt.Errorf("mark message delivered: %w", err)
@@ -346,12 +354,16 @@ func (s *Store) MarkChatRead(ctx context.Context, chatID, userID string, upToSeq
 		return fmt.Errorf("begin mark read transaction: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := tx.Exec(ctx, `
+	tag, err := tx.Exec(ctx, `
 		UPDATE chat_members
 		SET last_read_seq = GREATEST(last_read_seq, $3)
-		WHERE chat_id = $1 AND user_id = $2 AND left_at IS NULL
-	`, chatID, userID, upToSeq); err != nil {
+		WHERE chat_id = $1 AND user_id = $2::uuid AND left_at IS NULL
+	`, chatID, userID, upToSeq)
+	if err != nil {
 		return fmt.Errorf("update last read sequence: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return domain.ErrNotChatMember
 	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE message_statuses ms
@@ -359,8 +371,8 @@ func (s *Store) MarkChatRead(ctx context.Context, chatID, userID string, upToSeq
 		FROM messages m
 		WHERE ms.message_id = m.id
 		  AND m.chat_id = $1
-		  AND m.chat_seq <= $2
-		  AND ms.user_id = $3
+		  AND m.seq <= $2
+		  AND ms.user_id = $3::uuid
 	`, chatID, upToSeq, userID, at); err != nil {
 		return fmt.Errorf("mark messages read: %w", err)
 	}
@@ -372,9 +384,37 @@ func (s *Store) MarkChatRead(ctx context.Context, chatID, userID string, upToSeq
 
 func (s *Store) CountUnreadMessages(ctx context.Context, userID string) (int, error) {
 	var count int
-	err := s.pool.QueryRow(ctx, `SELECT count(*) FROM chat_members cm JOIN messages m ON m.chat_id=cm.chat_id WHERE cm.user_id=$1 AND cm.left_at IS NULL AND m.sender_id<>$1 AND m.chat_seq>cm.last_read_seq AND m.chat_seq>=cm.visible_from_seq`, userID).Scan(&count)
+	err := s.pool.QueryRow(ctx, `
+		SELECT count(*)
+		FROM chat_members cm
+		JOIN messages m ON m.chat_id = cm.chat_id
+		WHERE cm.user_id = $1::uuid
+		  AND cm.left_at IS NULL
+		  AND m.sender_id <> $1::uuid
+		  AND m.seq > cm.last_read_seq
+		  AND m.seq >= cm.visible_from_seq
+	`, userID).Scan(&count)
 	if err != nil {
 		return 0, fmt.Errorf("count unread messages: %w", err)
+	}
+	return count, nil
+}
+
+func (s *Store) CountUnreadMessagesInChat(ctx context.Context, chatID, userID string) (int, error) {
+	var count int
+	err := s.pool.QueryRow(ctx, `
+		SELECT count(*)
+		FROM chat_members cm
+		JOIN messages m ON m.chat_id = cm.chat_id
+		WHERE cm.chat_id = $1
+		  AND cm.user_id = $2::uuid
+		  AND cm.left_at IS NULL
+		  AND m.sender_id <> $2::uuid
+		  AND m.seq > cm.last_read_seq
+		  AND m.seq >= cm.visible_from_seq
+	`, chatID, userID).Scan(&count)
+	if err != nil {
+		return 0, fmt.Errorf("count unread messages in chat: %w", err)
 	}
 	return count, nil
 }
