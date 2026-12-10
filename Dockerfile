@@ -14,13 +14,15 @@ FROM alpine:3.24.4
 
 RUN apk add --no-cache ca-certificates \
     && addgroup -g 10001 -S amini \
-    && adduser -S -D -H -u 10001 -G amini amini
+    && adduser -S -D -H -u 10001 -G amini amini \
+    && mkdir -p /data/files \
+    && chown -R amini:amini /data
 
 WORKDIR /app
 
 COPY --from=build /out/amini-server /usr/local/bin/amini-server
 
 USER amini:amini
-EXPOSE 8080
+EXPOSE 8000
 
 ENTRYPOINT ["/usr/local/bin/amini-server"]

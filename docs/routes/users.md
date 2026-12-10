@@ -3,7 +3,6 @@
 Реализованные user/device routes описаны в [Authentication, users и devices API](auth.md):
 
 - `GET /users?q=&limit=&cursor=`
-- `GET /users/me`
 - `GET /users/{user_id}/keys`
 - `GET /devices`
 - `POST /devices`

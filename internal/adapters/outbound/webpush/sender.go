@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/hmac"
@@ -39,8 +40,16 @@ func NewSender(vapidPublicKey, vapidPrivateKey, subject string) (*Sender, error)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := parseP256PublicKey(vapidPublicKey); err != nil {
+	configuredPublicKey, err := parseP256PublicKey(vapidPublicKey)
+	if err != nil {
 		return nil, fmt.Errorf("parse VAPID public key: %w", err)
+	}
+	derivedPublicKey, err := privateKey.PublicKey.Bytes()
+	if err != nil {
+		return nil, fmt.Errorf("encode derived VAPID public key: %w", err)
+	}
+	if !bytes.Equal(configuredPublicKey, derivedPublicKey) {
+		return nil, errors.New("VAPID public key does not match the private key")
 	}
 	return &Sender{
 		vapidPublicKey:  strings.TrimSpace(vapidPublicKey),
@@ -90,25 +99,24 @@ func encryptPushPayload(payload []byte, p256dhValue, authValue string) ([]byte, 
 	if err != nil {
 		return nil, errors.New("subscription p256dh is not valid base64url")
 	}
-	userX, userY := elliptic.Unmarshal(elliptic.P256(), userPublicKeyBytes)
-	if userX == nil {
+	userPublicKey, err := ecdh.P256().NewPublicKey(userPublicKeyBytes)
+	if err != nil {
 		return nil, errors.New("subscription p256dh is not a valid P-256 point")
 	}
 	authSecret, err := base64.RawURLEncoding.DecodeString(strings.TrimSpace(authValue))
-	if err != nil || len(authSecret) < 16 {
+	if err != nil || len(authSecret) != 16 {
 		return nil, errors.New("subscription auth secret is invalid")
 	}
 
-	ephemeral, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	ephemeral, err := ecdh.P256().GenerateKey(rand.Reader)
 	if err != nil {
 		return nil, err
 	}
-	sharedX, _ := elliptic.P256().ScalarMult(userX, userY, ephemeral.D.Bytes())
-	if sharedX == nil {
+	sharedSecret, err := ephemeral.ECDH(userPublicKey)
+	if err != nil {
 		return nil, errors.New("failed to derive ECDH shared secret")
 	}
-	sharedSecret := padScalar(sharedX)
-	ephemeralPublic := elliptic.Marshal(elliptic.P256(), ephemeral.PublicKey.X, ephemeral.PublicKey.Y)
+	ephemeralPublic := ephemeral.PublicKey().Bytes()
 
 	prkKey := hkdfExtract(authSecret, sharedSecret)
 	keyInfo := append([]byte("WebPush: info\x00"), userPublicKeyBytes...)
@@ -131,12 +139,16 @@ func encryptPushPayload(payload []byte, p256dhValue, authValue string) ([]byte, 
 	if err != nil {
 		return nil, err
 	}
+	const recordSize = uint32(4096)
+	maxPayloadBytes := int(recordSize) - gcm.Overhead() - 1
+	if len(payload) > maxPayloadBytes {
+		return nil, fmt.Errorf("web push payload exceeds %d bytes", maxPayloadBytes)
+	}
 	plaintext := make([]byte, 0, len(payload)+1)
 	plaintext = append(plaintext, payload...)
 	plaintext = append(plaintext, 2)
 	ciphertext := gcm.Seal(nil, nonce, plaintext, nil)
 
-	recordSize := uint32(len(ciphertext) + len(ephemeralPublic) + 1 + 16)
 	body := make([]byte, 0, len(salt)+4+1+len(ephemeralPublic)+len(ciphertext))
 	body = append(body, salt...)
 	var sizeBuffer [4]byte
@@ -175,13 +187,11 @@ func parseVAPIDPrivateKey(value string) (*ecdsa.PrivateKey, error) {
 	if err != nil || len(decoded) != 32 {
 		return nil, errors.New("VAPID private key must be a base64url-encoded 32-byte P-256 scalar")
 	}
-	d := new(big.Int).SetBytes(decoded)
-	curve := elliptic.P256()
-	if d.Sign() <= 0 || d.Cmp(curve.Params().N) >= 0 {
+	privateKey, err := ecdsa.ParseRawPrivateKey(elliptic.P256(), decoded)
+	if err != nil {
 		return nil, errors.New("VAPID private key scalar is outside the P-256 range")
 	}
-	x, y := curve.ScalarBaseMult(decoded)
-	return &ecdsa.PrivateKey{PublicKey: ecdsa.PublicKey{Curve: curve, X: x, Y: y}, D: d}, nil
+	return privateKey, nil
 }
 
 func parseP256PublicKey(value string) ([]byte, error) {
@@ -189,7 +199,7 @@ func parseP256PublicKey(value string) ([]byte, error) {
 	if err != nil || len(decoded) != 65 {
 		return nil, errors.New("public key must be a base64url-encoded uncompressed P-256 point")
 	}
-	if x, y := elliptic.Unmarshal(elliptic.P256(), decoded); x == nil || y == nil {
+	if _, err := ecdh.P256().NewPublicKey(decoded); err != nil {
 		return nil, errors.New("public key is not on the P-256 curve")
 	}
 	return decoded, nil

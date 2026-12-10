@@ -19,7 +19,7 @@ Backend мессенджера Amini на Go и PostgreSQL. Репозитори
 - export/delete пользователя и retention cleanup;
 - admin/auditor roles, user lifecycle и append-only hash-chained audit;
 - Prometheus-compatible `/metrics` для внутренней сети;
-- encrypted backup/restore scripts и Caddy TLS profile;
+- encrypted backup/restore scripts и reverse-proxy deployment;
 - security headers, strict CORS/Origin validation, body limits, timeouts и rate limiting.
 
 bcrypt, старые API aliases, plaintext compatibility mode и миграция старых данных отсутствуют намеренно. БД должна создаваться по чистой MVP-схеме.
@@ -28,16 +28,12 @@ bcrypt, старые API aliases, plaintext compatibility mode и миграци
 
 ```bash
 docker compose up --build -d
-curl http://localhost:8080/healthz
+curl http://localhost:8000/healthz
 ```
 
 Ожидаемый ответ: `{"status":"ok"}`.
 
-Для HTTPS/WSS через Caddy:
-
-```bash
-docker compose --profile tls up --build -d
-```
+Для HTTPS/WSS на сервере используется внешний reverse proxy; приложение доступно локально на `127.0.0.1:8000`.
 
 Для разработки backend на хосте:
 
@@ -57,16 +53,19 @@ Authentication/users/devices:
 
 - `POST /register`, `POST /login`, `POST /auth/refresh`, `POST /logout`;
 - `POST /auth/change-password`;
-- `GET /users`, `GET /users/me`, `GET /users/{user_id}/keys`;
+- `GET /users`, `GET /users/{user_id}/keys`;
 - `GET /devices`, `POST /devices`, `DELETE /devices/{device_id}`.
 
 Chats/messages/sync:
 
-- `POST /chats`, `GET /chats`, `GET /chats/{chat_id}`;
-- `POST /chats/{chat_id}/members`, `DELETE /chats/{chat_id}/members/{user_id}`, `PATCH /chats/{chat_id}/members/{user_id}`;
-- `POST /chats/{chat_id}/messages`;
+- `POST /groups`, `GET /groups`, `GET /groups/{chat_id}`;
+- `POST /groups/{chat_id}/members`, `DELETE /groups/{chat_id}/members/{user_id}`, `PATCH /groups/{chat_id}/members/{user_id}`;
+- `GET /chats`, `GET /chats/{chat_id}`, `PATCH /chats/{chat_id}/notifications`;
 - `GET /history?chat_id=...` или `GET /history?to=...`;
 - `GET /sync?since_seq=...`;
+- `POST /files`, `GET /files/{file_id}`;
+- `POST /push/subscribe`, `DELETE /push/subscribe`;
+- `PUT /devices/{device_id}/key-backup`, `GET /me/key-backups`, `DELETE /devices/{device_id}/key-backup`;
 - `GET /ws`.
 
 Privacy/admin/operations:
@@ -121,7 +120,7 @@ make test-integration
 - [Messages/sync/privacy API](docs/routes/messages.md)
 - [Admin/audit API](docs/routes/admin.md)
 - [WebSocket protocol](docs/websocket.md)
-- [TLS profile](docs/tls.md)
+- [Reverse proxy/TLS](docs/tls.md)
 - [Backup/restore](docs/backup.md)
 
 ## Ограничения MVP
@@ -129,4 +128,4 @@ make test-integration
 - realtime hub и in-memory rate limiting рассчитаны на один backend instance;
 - серверный full-text search по содержимому сообщений невозможен в E2E-модели;
 - новое устройство не получает старую историю без wrapped keys;
-- attachments, Web Push, QR verification, WAL/PITR и horizontal scaling вне MVP.
+- QR verification, WAL/PITR и horizontal scaling вне текущего scope.

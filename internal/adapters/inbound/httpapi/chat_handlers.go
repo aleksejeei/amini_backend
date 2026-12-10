@@ -166,6 +166,8 @@ func (s *Server) writeChatError(w http.ResponseWriter, r *http.Request, err erro
 	case writeValidationError(w, r, err):
 	case errors.Is(err, domain.ErrAccessDenied):
 		writeError(w, r, http.StatusForbidden, "ACCESS_DENIED", "operation is not allowed")
+	case errors.Is(err, domain.ErrConflict):
+		writeError(w, r, http.StatusConflict, "CONFLICT", "group member already exists")
 	case errors.Is(err, domain.ErrUserNotFound), errors.Is(err, domain.ErrChatNotFound), errors.Is(err, domain.ErrNotChatMember):
 		writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "chat or user was not found")
 	default:

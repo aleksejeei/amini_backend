@@ -21,7 +21,19 @@ func (s *Store) GetLastSyncSeq(ctx context.Context, deviceID string) (int64, err
 
 var _ domain.SyncRepository = (*Store)(nil)
 
+const globalSequenceLockKey int64 = 73040522
+
+func lockGlobalSequenceTx(ctx context.Context, tx pgx.Tx) error {
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, globalSequenceLockKey); err != nil {
+		return fmt.Errorf("lock global sequence: %w", err)
+	}
+	return nil
+}
+
 func appendDeviceEventTx(ctx context.Context, tx pgx.Tx, deviceID, eventType string, payload json.RawMessage, at time.Time) (int64, error) {
+	if err := lockGlobalSequenceTx(ctx, tx); err != nil {
+		return 0, err
+	}
 	if payload == nil {
 		payload = json.RawMessage(`{}`)
 	}

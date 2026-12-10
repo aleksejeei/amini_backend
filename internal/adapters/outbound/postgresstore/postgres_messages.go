@@ -53,17 +53,14 @@ func (s *Store) SaveEncryptedMessage(ctx context.Context, input domain.NewMessag
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var memberCount int
-	if err := tx.QueryRow(ctx, `
-		SELECT count(*) FROM chat_members
-		WHERE chat_id = $1 AND user_id = $2::uuid AND left_at IS NULL
-	`, input.ChatID, input.SenderID).Scan(&memberCount); err != nil {
-		return domain.StoredMessage{}, false, fmt.Errorf("check sender membership: %w", err)
-	}
-	if memberCount == 0 {
-		return domain.StoredMessage{}, false, domain.ErrNotChatMember
+	keyOwners, err := validateMessageRecipientStateTx(ctx, tx, input)
+	if err != nil {
+		return domain.StoredMessage{}, false, err
 	}
 
+	if err := lockGlobalSequenceTx(ctx, tx); err != nil {
+		return domain.StoredMessage{}, false, err
+	}
 	message, err := scanMessage(tx.QueryRow(ctx, `
 		INSERT INTO messages (id, chat_id, sender_id, sender_device_id, client_msg_id, type, data, iv, mentions, created_at)
 		VALUES ($1::uuid,$2,$3::uuid,$4::uuid,$5::uuid,$6,$7,$8,$9::jsonb,$10)
@@ -84,10 +81,7 @@ func (s *Store) SaveEncryptedMessage(ctx context.Context, input domain.NewMessag
 
 	keys := make([]domain.MessageKey, 0, len(input.Keys))
 	for _, key := range input.Keys {
-		var userID string
-		if err := tx.QueryRow(ctx, `SELECT user_id::text FROM devices WHERE id = $1::uuid AND revoked_at IS NULL`, key.DeviceID).Scan(&userID); err != nil {
-			return domain.StoredMessage{}, false, fmt.Errorf("resolve key device: %w", err)
-		}
+		userID := keyOwners[key.DeviceID]
 		var inserted domain.MessageKey
 		if err := tx.QueryRow(ctx, `
 			INSERT INTO message_keys (message_id, device_id, user_id, key, algorithm, created_at)
@@ -130,6 +124,105 @@ func (s *Store) SaveEncryptedMessage(ctx context.Context, input domain.NewMessag
 		return domain.StoredMessage{}, false, fmt.Errorf("commit encrypted message: %w", err)
 	}
 	return stored, false, nil
+}
+
+type recipientDeviceState struct {
+	userID    string
+	keyed     bool
+	algorithm string
+}
+
+func validateMessageRecipientStateTx(ctx context.Context, tx pgx.Tx, input domain.NewMessageRecord) (map[string]string, error) {
+	var chatID string
+	if err := tx.QueryRow(ctx, `SELECT id FROM chats WHERE id = $1 FOR UPDATE`, input.ChatID).Scan(&chatID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, domain.ErrChatNotFound
+		}
+		return nil, fmt.Errorf("lock chat for message validation: %w", err)
+	}
+
+	memberRows, err := tx.Query(ctx, `
+		SELECT user_id::text
+		FROM chat_members
+		WHERE chat_id = $1 AND left_at IS NULL
+		ORDER BY user_id
+		FOR UPDATE
+	`, input.ChatID)
+	if err != nil {
+		return nil, fmt.Errorf("lock chat members for message validation: %w", err)
+	}
+	activeMembers := make(map[string]bool)
+	for memberRows.Next() {
+		var userID string
+		if err := memberRows.Scan(&userID); err != nil {
+			memberRows.Close()
+			return nil, fmt.Errorf("scan active chat member: %w", err)
+		}
+		activeMembers[userID] = true
+	}
+	memberRows.Close()
+	if err := memberRows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate active chat members: %w", err)
+	}
+	if !activeMembers[input.SenderID] {
+		return nil, domain.ErrNotChatMember
+	}
+	if len(activeMembers) != len(input.ParticipantIDs) {
+		return nil, domain.ErrConflict
+	}
+	for _, participantID := range input.ParticipantIDs {
+		if !activeMembers[participantID] {
+			return nil, domain.ErrConflict
+		}
+	}
+
+	participantIDs := make([]string, 0, len(activeMembers))
+	for participantID := range activeMembers {
+		participantIDs = append(participantIDs, participantID)
+	}
+	deviceRows, err := tx.Query(ctx, `
+		SELECT id::text,user_id::text,(pubkey IS NOT NULL),key_algorithm
+		FROM devices
+		WHERE user_id = ANY($1::uuid[]) AND revoked_at IS NULL
+		ORDER BY id
+		FOR UPDATE
+	`, participantIDs)
+	if err != nil {
+		return nil, fmt.Errorf("lock recipient devices for message validation: %w", err)
+	}
+	devices := make(map[string]recipientDeviceState)
+	keyedCount := 0
+	for deviceRows.Next() {
+		var deviceID string
+		var state recipientDeviceState
+		if err := deviceRows.Scan(&deviceID, &state.userID, &state.keyed, &state.algorithm); err != nil {
+			deviceRows.Close()
+			return nil, fmt.Errorf("scan recipient device: %w", err)
+		}
+		devices[deviceID] = state
+		if state.keyed {
+			keyedCount++
+		}
+	}
+	deviceRows.Close()
+	if err := deviceRows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate recipient devices: %w", err)
+	}
+
+	if len(input.Keys) != keyedCount {
+		return nil, domain.ErrKeyMismatch
+	}
+	keyOwners := make(map[string]string, len(input.Keys))
+	seen := make(map[string]bool, len(input.Keys))
+	for _, key := range input.Keys {
+		state, ok := devices[key.DeviceID]
+		if !ok || !state.keyed || seen[key.DeviceID] || state.algorithm != "RSA-OAEP-SHA-256" {
+			return nil, domain.ErrKeyMismatch
+		}
+		seen[key.DeviceID] = true
+		keyOwners[key.DeviceID] = state.userID
+	}
+	return keyOwners, nil
 }
 
 func sameEncryptedMessage(stored domain.StoredMessage, input domain.NewMessageRecord) bool {

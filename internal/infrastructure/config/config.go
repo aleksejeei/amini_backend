@@ -63,7 +63,7 @@ func Load() (Config, error) {
 	retentionDays := 365
 	cfg := Config{
 		Env:                    getEnv("APP_ENV", "development"),
-		HTTPAddr:               getEnv("HTTP_ADDR", ":8080"),
+		HTTPAddr:               getEnv("HTTP_ADDR", ":8000"),
 		DatabaseURL:            firstEnv("DATABASE_URL", "DB_DSN"),
 		JWTSecret:              getEnv("JWT_SECRET", "dev-only-secret-change-me"),
 		AccessTTL:              15 * time.Minute,

@@ -16,18 +16,15 @@ internal/
 │   │   └── websocket/          — WebSocket auth, realtime delivery, presence
 │   └── outbound/
 │       ├── postgresstore/      — PostgreSQL repositories, transactions, audit/sync/privacy/retention
+│       ├── filestorage/        — atomic local storage encrypted file blobs
+│       ├── webpush/            — RFC 8291/8292 Web Push sender
 │       └── security/           — Argon2id и JWT adapters
 └── infrastructure/             — config, JSON logging, PostgreSQL, migrations, metrics
 ```
 
 ## Реализованный MVP scope
 
-Реализованы все четыре этапа backend MVP:
-
-1. identity/session/device foundation;
-2. encrypted direct messaging и realtime delivery;
-3. groups, membership boundaries, durable sync, notifications, privacy/retention;
-4. admin/auditor lifecycle, audit verification, hardening, metrics, TLS profile, backup/restore и tests.
+Реализован backend contract v1.1: identity/session/device foundation, encrypted direct/group messaging, realtime delivery и durable sync, encrypted files, neutral Web Push, key backups, privacy/retention, admin/audit и operational hardening.
 
 Backend не шифрует и не расшифровывает сообщения. Криптография выполняется клиентом. Сервер валидирует структуру envelope, хранит ciphertext и доставляет device-specific wrapped keys.
 
@@ -43,7 +40,7 @@ Backend не шифрует и не расшифровывает сообщен�
 ### Login
 
 1. Проверяется throttle по username+IP.
-2. Unknown username и wrong password получают одинаковый `AUTH_INVALID_CREDENTIALS`; для unknown username выполняется dummy Argon2id comparison.
+2. Unknown username и wrong password получают одинаковый `INVALID_CREDENTIALS`; для unknown username выполняется dummy Argon2id comparison.
 3. Login либо использует существующее активное устройство по `device_id`, либо атомарно создаёт новое устройство и session.
 4. Access JWT содержит `sub`, `sid`, `did`, `jti` и живёт не более 15 минут.
 5. Refresh token является opaque random token, возвращается только в HttpOnly cookie и хранится в БД как SHA-256 hash.
@@ -67,7 +64,7 @@ Access-token middleware дополнительно проверяет актуа
 - минимум 2048 бит;
 - SHA-256 fingerprint DER/SPKI.
 
-Backend регистрирует, заменяет и отзывает ключи. Перед сохранением сообщения проверяется exact match набора wrapped keys активным устройствам всех активных участников; revoked device не получает новые envelopes. Если состав участников/устройств изменился, клиент получает `KEY_MISMATCH` и должен повторить отправку с тем же `client_msg_id`.
+Backend регистрирует, заменяет и отзывает ключи. Непосредственно в транзакции сохранения сообщения блокируются chat/member/device rows и проверяется exact match набора wrapped keys активным устройствам всех активных участников; revoked device не получает новые envelopes. Если состав устройств изменился, клиент получает `KEY_MISMATCH`; при конкурентном изменении состава участников — `CONFLICT`. В обоих случаях клиент должен перечитать состояние чата/ключей и повторить отправку с тем же `client_msg_id`.
 
 ## Messaging model
 
@@ -86,14 +83,14 @@ Backend регистрирует, заменяет и отзывает ключ�
 
 WebSocket использует auth внутри соединения; JWT в query запрещён.
 
-Realtime hub является in-memory и рассчитан на один backend instance. Для offline/durable recovery каждое realtime-событие сначала записывается в per-device `device_events`, затем доставляется online-устройству. `GET /sync?since_seq=` возвращает пропущенные события в порядке `sync_seq`.
+Realtime hub является in-memory и рассчитан на один backend instance. Для offline/durable recovery каждое realtime-событие сначала записывается в per-device `device_events`, затем доставляется online-устройству. `GET /sync?since_seq=` возвращает пропущенные события в порядке глобального `seq`; у конкретного устройства значения могут быть разреженными. Выделение глобального `seq` сериализуется transaction-scoped advisory lock, поэтому порядок выданных значений соответствует порядку commit; rollback может оставлять допустимые gaps.
 
 В sync/realtime поток записываются:
 
 - `message` и `message_sync`;
 - `status_update`;
 - `group_updated`;
-- `key_changed` и `device_revoked`;
+- `device_event` для key registration/rotation/revocation;
 - `unread_update`;
 - neutral `notification` без plaintext/ciphertext/keys.
 
@@ -144,10 +141,10 @@ Production config validation отклоняет слабый/default JWT secret,
 - `/healthz` — процесс жив;
 - `/readyz` — PostgreSQL доступен;
 - `/metrics` — Prometheus text format, только internal CIDRs;
-- Caddy compose profile обеспечивает HTTPS/WSS termination;
+- backend публикуется на `127.0.0.1:8000`; HTTPS/WSS termination выполняет внешний reverse proxy;
 - backup script создаёт encrypted PostgreSQL custom dump;
 - restore script восстанавливает только в новую isolated database.
 
 ## Масштабирование и post-MVP
 
-Текущие in-memory компоненты — realtime hub и sliding-window rate limiters. Для horizontal scaling потребуется Redis/PostgreSQL-backed rate limiting и external realtime broker. WAL/PITR, attachments, Web Push, QR verification и key backup также вне MVP.
+Текущие in-memory компоненты — realtime hub и sliding-window rate limiters. Для horizontal scaling потребуется Redis/PostgreSQL-backed rate limiting и external realtime broker. WAL/PITR и QR verification вне текущего scope.

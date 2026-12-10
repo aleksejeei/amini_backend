@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-BASE_URL="${BASE_URL:-http://localhost:8080}"
+BASE_URL="${BASE_URL:-http://localhost:8000}"
 PASSWORD="${SMOKE_PASSWORD:-N0thEncountered!}"
 WORKDIR="$(mktemp -d)"
 trap 'rm -rf "$WORKDIR"' EXIT
@@ -64,8 +64,11 @@ curl -fsS -X PUT "$BASE_URL/devices/$device_a/key-backup" -H "Authorization: Bea
 curl -fsS "$BASE_URL/me/key-backups" -H "Authorization: Bearer $token_a" |
   python3 -c 'import json,sys; data=json.load(sys.stdin); assert any(item["device_id"] == sys.argv[1] for item in data["items"])' "$device_a"
 
+openssl ecparam -name prime256v1 -genkey -noout -out "$WORKDIR/push.pem"
+push_p256dh="$(openssl ec -in "$WORKDIR/push.pem" -pubout -outform DER 2>/dev/null | tail -c 65 | base64 -w0 | tr '+/' '-_' | tr -d '=')"
+push_auth="$(openssl rand 16 | base64 -w0 | tr '+/' '-_' | tr -d '=')"
 curl -fsS -X POST "$BASE_URL/push/subscribe" -H "Authorization: Bearer $token_a" -H 'Content-Type: application/json' \
-  -d '{"endpoint":"https://push.example.invalid/smoke-endpoint","keys":{"p256dh":"BPc6v1HqiV1h4zZQ5TgqB0wR7j4n0r0hHq6v0h0h0h0h0h0h0h0h0h0h0h0h0h0h0h0h0h0h0h0h0h0h0h0h0hA","auth":"0123456789abcdef"}}' >/dev/null || true
+  -d "{\"endpoint\":\"https://push.example.invalid/smoke-endpoint-$suffix\",\"keys\":{\"p256dh\":\"$push_p256dh\",\"auth\":\"$push_auth\"}}" >/dev/null
 
 curl -fsS "$BASE_URL/chats" -H "Authorization: Bearer $token_a" |
   python3 -c 'import json,sys; data=json.load(sys.stdin); assert any(item["id"] == sys.argv[1] for item in data["items"])' "$chat_id"

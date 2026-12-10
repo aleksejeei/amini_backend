@@ -13,6 +13,7 @@ import (
 	"amini/internal/application"
 	"amini/internal/domain"
 
+	"github.com/google/uuid"
 	gorillaws "github.com/gorilla/websocket"
 )
 
@@ -58,7 +59,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	conn.SetReadLimit(64 * 1024)
+	conn.SetReadLimit(256 * 1024)
 	_ = conn.SetReadDeadline(time.Now().Add(h.timeout))
 	var authEvent inboundEvent
 	if err := conn.ReadJSON(&authEvent); err != nil || authEvent.Type != "auth" {
@@ -267,7 +268,7 @@ func (h *Handler) monitorTokenExpiry(c *client) {
 		if remaining <= time.Minute && !alreadyNotified {
 			c.lastExpiryNotify = expiresAt
 			c.mu.Unlock()
-			c.enqueue(outgoingEvent{Type: "token_expiring", Payload: map[string]any{"expires_at": expiresAt.UnixMilli(), "expires_in": int(remaining.Seconds())}})
+			c.enqueue(outgoingEvent{Type: "token_expiring", ID: uuid.NewString(), Payload: map[string]any{"expires_at": expiresAt.UnixMilli(), "expires_in": int(remaining.Seconds())}})
 			continue
 		}
 		c.mu.Unlock()

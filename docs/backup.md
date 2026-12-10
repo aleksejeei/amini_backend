@@ -7,7 +7,7 @@
 - Retention локальных backup-файлов: 35 дней.
 - WAL archiving и point-in-time recovery не входят в MVP и должны быть добавлены после него для меньшего RPO.
 
-Backup содержит ciphertext сообщений, ключевые envelope, метаданные пользователей и audit log. Поэтому файл обязательно шифруется даже при E2E-модели.
+PostgreSQL backup содержит ciphertext сообщений, ключевые envelope, file metadata, метаданные пользователей и audit log. Поэтому файл обязательно шифруется даже при E2E-модели. Binary file blobs хранятся вне PostgreSQL в volume `amini-files` и должны резервироваться отдельным volume snapshot/filesystem backup в той же операционной процедуре.
 
 ## Создание backup
 
@@ -76,3 +76,4 @@ docker exec amini-postgres dropdb -U amini amini_restore_test
 - Нет WAL/PITR.
 - Нет automated periodic backup scheduler в compose; запускать через cron/systemd/external job.
 - Нет automatic overwrite production database.
+- Нет integrated backup encrypted file blobs из `amini-files`; без отдельного volume backup восстановленная БД будет содержать metadata файлов, но сами blobs будут недоступны.

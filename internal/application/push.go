@@ -2,6 +2,7 @@ package application
 
 import (
 	"context"
+	"crypto/ecdh"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -52,7 +53,16 @@ func (s *PushService) Start(ctx context.Context, workers int) {
 						continue
 					}
 					sendCtx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-					err := s.sender.Send(sendCtx, job.subscription, job.payload)
+					var err error
+					for attempt := 0; attempt < 3; attempt++ {
+						err = s.sender.Send(sendCtx, job.subscription, job.payload)
+						if err == nil || errors.Is(err, domain.ErrPushSubscriptionGone) || sendCtx.Err() != nil {
+							break
+						}
+						if attempt < 2 {
+							time.Sleep(time.Duration(attempt+1) * time.Second)
+						}
+					}
 					cancel()
 					if errors.Is(err, domain.ErrPushSubscriptionGone) {
 						_ = s.repo.DeletePushSubscriptionByEndpoint(context.Background(), job.subscription.Endpoint)
@@ -81,10 +91,15 @@ func (s *PushService) Subscribe(ctx context.Context, input PushSubscribeInput) (
 	})
 }
 
-func validateBase64URLPart(value, field string, minDecoded int) error {
+func validateBase64URLPart(value, field string, decodedLength int) error {
 	decoded, err := base64.RawURLEncoding.DecodeString(strings.TrimSpace(value))
-	if err != nil || len(decoded) < minDecoded {
+	if err != nil || len(decoded) != decodedLength {
 		return domain.NewValidationError(field, "must be valid base64url key material")
+	}
+	if field == "keys.p256dh" {
+		if _, err := ecdh.P256().NewPublicKey(decoded); err != nil {
+			return domain.NewValidationError(field, "must be an uncompressed P-256 point")
+		}
 	}
 	return nil
 }

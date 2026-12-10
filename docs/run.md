@@ -13,10 +13,10 @@ Health checks: `GET /healthz`, `GET /readyz`.
 ## Docker Compose
 
 ```bash
-docker compose up --build postgres app
+docker compose up --build -d postgres app
 ```
 
-Compose создаёт отдельный volume `amini-files` для encrypted file blobs. При обновлении со старой версии volume PostgreSQL нужно пересоздать вручную после backup/restore решения; automatic destructive migration отсутствует намеренно.
+Compose создаёт отдельный volume `amini-files` для encrypted file blobs и публикует backend на `127.0.0.1:${HTTP_PORT:-8000}`. TLS termination выполняется внешним reverse proxy. При обновлении со старой версии volume PostgreSQL нужно пересоздать вручную после backup/restore решения; automatic destructive migration отсутствует намеренно.
 
 ## Ключевые env
 
@@ -32,7 +32,7 @@ Compose создаёт отдельный volume `amini-files` для encrypted 
 Smoke после запуска:
 
 ```bash
-BASE_URL=http://localhost:8080 ./scripts/smoke.sh
+BASE_URL=http://localhost:8000 ./scripts/smoke.sh
 ```
 
 Основной контроль качества: `go test ./...`, `go vet ./...`, `go build ./cmd/app`.

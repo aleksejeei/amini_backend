@@ -78,7 +78,10 @@ func createIntegrationUser(t *testing.T, pool *pgxpool.Pool, username string) st
 func createIntegrationDevice(t *testing.T, pool *pgxpool.Pool, userID, name string) string {
 	t.Helper()
 	id := uuid.NewString()
-	_, err := pool.Exec(context.Background(), `INSERT INTO devices(id,user_id,name,last_seen_at) VALUES($1::uuid,$2::uuid,$3,now())`, id, userID, name)
+	_, err := pool.Exec(context.Background(), `
+		INSERT INTO devices(id,user_id,name,pubkey,fingerprint,last_seen_at)
+		VALUES($1::uuid,$2::uuid,$3,'integration-spki','0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',now())
+	`, id, userID, name)
 	if err != nil {
 		t.Fatalf("create device: %v", err)
 	}
@@ -132,6 +135,32 @@ func TestSaveEncryptedMessageUsesGlobalSequenceAndIdempotency(t *testing.T) {
 	record.Data = "different"
 	if _, _, err := store.SaveEncryptedMessage(ctx, record); err != domain.ErrConflict {
 		t.Fatalf("conflicting client_msg_id must return ErrConflict, got %v", err)
+	}
+
+	missingKey := record
+	missingKey.ID = uuid.NewString()
+	missingKey.ClientMsgID = uuid.NewString()
+	missingKey.Data = "ZW5jcnlwdGVk"
+	missingKey.Keys = missingKey.Keys[:1]
+	if _, _, err := store.SaveEncryptedMessage(ctx, missingKey); err != domain.ErrKeyMismatch {
+		t.Fatalf("incomplete exact key fan-out must return ErrKeyMismatch, got %v", err)
+	}
+
+	staleMembers := record
+	staleMembers.ID = uuid.NewString()
+	staleMembers.ClientMsgID = uuid.NewString()
+	staleMembers.Data = "ZW5jcnlwdGVk"
+	staleMembers.ParticipantIDs = staleMembers.ParticipantIDs[:1]
+	if _, _, err := store.SaveEncryptedMessage(ctx, staleMembers); err != domain.ErrConflict {
+		t.Fatalf("stale member fan-out must return ErrConflict, got %v", err)
+	}
+
+	var rejectedCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM messages WHERE id = ANY($1::uuid[])`, []string{missingKey.ID, staleMembers.ID}).Scan(&rejectedCount); err != nil {
+		t.Fatalf("count rejected messages: %v", err)
+	}
+	if rejectedCount != 0 {
+		t.Fatalf("invalid fan-out messages must not be persisted, got %d", rejectedCount)
 	}
 
 	var eventCount int

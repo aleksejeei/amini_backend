@@ -101,11 +101,11 @@ func (s *FileService) CleanupExpired(ctx context.Context, before time.Time, batc
 		return err
 	}
 	for _, file := range files {
-		if err := s.files.DeleteFile(ctx, file.ID); err != nil {
-			return fmt.Errorf("delete expired file metadata: %w", err)
-		}
 		if err := s.storage.Delete(ctx, file.StoragePath); err != nil {
 			return fmt.Errorf("delete expired file blob: %w", err)
+		}
+		if err := s.files.DeleteFile(ctx, file.ID); err != nil {
+			return fmt.Errorf("delete expired file metadata: %w", err)
 		}
 	}
 	return nil

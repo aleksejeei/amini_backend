@@ -15,7 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-const auditLockKey int64 = 73040522
+const auditLockKey int64 = 73040523
 
 func (s *Store) AppendAuditEvent(ctx context.Context, input domain.AuditEventInput) error {
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})

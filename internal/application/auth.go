@@ -223,7 +223,7 @@ func (s *AuthService) Login(ctx context.Context, input LoginInput) (AuthResult, 
 		Session:          session,
 		AccessToken:      accessToken,
 		RefreshToken:     refreshToken,
-		RefreshExpiresAt: now.Add(s.config.RefreshTTL),
+		RefreshExpiresAt: cappedRefreshExpiresAt(now, session.AbsoluteExpiresAt, s.config.RefreshTTL),
 	}, nil
 }
 
@@ -285,7 +285,7 @@ func (s *AuthService) Refresh(ctx context.Context, input RefreshInput) (AuthResu
 		Session:          authContext.Session,
 		AccessToken:      accessToken,
 		RefreshToken:     newRefreshToken,
-		RefreshExpiresAt: now.Add(s.config.RefreshTTL),
+		RefreshExpiresAt: cappedRefreshExpiresAt(now, authContext.Session.AbsoluteExpiresAt, s.config.RefreshTTL),
 	}, nil
 }
 
@@ -377,10 +377,11 @@ func (s *AuthService) checkLoginThrottle(ctx context.Context, usernameNormalized
 	if count < s.config.LoginMaxAttempts {
 		return nil
 	}
-	retryAfter := latestFailure.Add(s.config.LoginLockout).Sub(now)
-	if retryAfter < 0 {
-		retryAfter = 0
+	lockoutEndsAt := latestFailure.Add(s.config.LoginLockout)
+	if !now.Before(lockoutEndsAt) {
+		return nil
 	}
+	retryAfter := lockoutEndsAt.Sub(now)
 	s.recordAuthAudit(ctx, securityContext, "", "", "security.login_rate_limited", "username", usernameNormalized, AuditResultFailure, map[string]any{"attempts": count})
 	return &domain.RateLimitedError{RetryAfter: retryAfter}
 }
@@ -395,7 +396,7 @@ func (s *AuthService) failLogin(ctx context.Context, usernameNormalized string, 
 
 func (s *AuthService) createDeviceBoundSession(ctx context.Context, userID string, input LoginDeviceInput, securityContext domain.SecurityContext, now time.Time) (domain.Device, domain.AuthSession, string, error) {
 	absoluteExpiresAt := now.Add(s.config.SessionAbsoluteTTL)
-	refreshExpiresAt := now.Add(s.config.RefreshTTL)
+	refreshExpiresAt := cappedRefreshExpiresAt(now, absoluteExpiresAt, s.config.RefreshTTL)
 
 	refreshToken, refreshHash, err := generateRefreshToken()
 	if err != nil {
@@ -479,6 +480,14 @@ func (s *AuthService) recordAuthAudit(ctx context.Context, securityContext domai
 		RequestID:     securityContext.RequestID,
 		Metadata:      metadata,
 	})
+}
+
+func cappedRefreshExpiresAt(now, absoluteExpiresAt time.Time, refreshTTL time.Duration) time.Time {
+	expiresAt := now.Add(refreshTTL)
+	if expiresAt.After(absoluteExpiresAt) {
+		return absoluteExpiresAt
+	}
+	return expiresAt
 }
 
 func generateRefreshToken() (token, tokenHash string, err error) {

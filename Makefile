@@ -1,4 +1,4 @@
-.PHONY: run build db-up db-down docker-up docker-up-tls docker-down docker-logs tidy backup restore-test smoke test-integration
+.PHONY: run build db-up db-down docker-up docker-down docker-logs tidy backup restore-test smoke test-integration
 
 run:
 	go run ./cmd/app
@@ -14,9 +14,6 @@ db-down:
 
 docker-up:
 	docker compose up --build -d
-
-docker-up-tls:
-	docker compose --profile tls up --build -d
 
 docker-down:
 	docker compose down
@@ -39,4 +36,4 @@ smoke:
 
 test-integration:
 	@test -n "$(AMINI_TEST_DATABASE_URL)" || (echo "Set AMINI_TEST_DATABASE_URL to a disposable database whose name contains 'test'"; exit 2)
-	go test ./internal/adapters/outbound/postgresstore -run Integration -v
+	go test ./internal/adapters/outbound/postgresstore -run TestSaveEncryptedMessageUsesGlobalSequenceAndIdempotency -v

@@ -199,6 +199,9 @@ func (s *ChatService) ChangeMembership(ctx context.Context, actor domain.AuthCon
 	now := time.Now().UTC()
 	switch action {
 	case "add":
+		if targetRole != "" {
+			return domain.ErrConflict
+		}
 		if len(chat.Members) >= 50 {
 			return domain.NewValidationError("member_ids", "group member limit exceeded")
 		}
