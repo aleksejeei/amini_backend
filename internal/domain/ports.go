@@ -172,6 +172,8 @@ type PushSender interface {
 }
 
 type KeyBackupRepository interface {
+	ListRecoveryMessages(ctx context.Context, scope RecoveryScope, after int64, limit int) ([]RecoveryMessage, error)
+	RestoreMessageKeys(ctx context.Context, scope RecoveryScope, keys []RestoredKey) error
 	UpsertKeyBackup(ctx context.Context, backup KeyBackup) (KeyBackup, error)
 	GetKeyBackup(ctx context.Context, userID, deviceID string) (KeyBackup, error)
 	ListKeyBackupsByUser(ctx context.Context, userID string) ([]KeyBackup, error)

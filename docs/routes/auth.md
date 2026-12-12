@@ -1,48 +1,79 @@
-# Auth, users и devices API
+# Вход, устройства и сессии
 
-Все timestamp в JSON — Unix milliseconds UTC. Ошибки: `{"error":{"code","message","request_id","details?"}}`; каждый response содержит `X-Request-Id`.
+[Общие правила и ошибки](README.md) · [Управление устройствами](users.md) · [Ключи и история](../encryption.md)
 
-## Регистрация и сессии
+## Один телефон, несколько аккаунтов
 
-`POST /register` создаёт пользователя без auto-login:
+Физический телефон не является `device_id`. Это UUID **регистрации данного экземпляра клиента у конкретного пользователя на конкретном сервере**. Имя устройства — метка, одинаковые имена допустимы. Сервер не ищет существующее устройство по имени.
+
+| Сценарий | Поле `device` при входе | Что сохранить |
+|---|---|---|
+| Первый вход A | `{"name":"iPhone"}` | Ответ `DA`, ключ A и подтверждение его публикации |
+| После выхода первый вход B на том же телефоне | `{"name":"iPhone"}` | Отдельный `DB` и отдельную пару B |
+| Возврат к A с сохранённой парой | `{"device_id":"<DA>"}` | Использовать прежний ключ A, проверить опубликованный отпечаток |
+| Вход B с ID A | Неверно | `401 INVALID_CREDENTIALS`, даже если пароль B верен |
+
+1. Сопоставлять `(сервер, trim(username).lowercase())` с сохранённым профилем, после входа проверять `user.id`. Постоянные данные (ключи, очереди, доверенные отпечатки, курсор sync, локальный кэш) разделять по серверу, пользователю и устройству. Не использовать «последний ID телефона» как общий.
+2. При переключении завершить запросы и refresh старой сессии, выполнить `POST /logout`, закрыть WS, очистить активный токен и изолировать кэш. Не удалять привязку и ключ при обычном выходе на личном устройстве. Начать новую сессию и WS. `reauth` не переключает аккаунты.
+3. Одна cookie с тем же именем, хостом и путём заменяет предыдущую. Для одновременных независимых сессий нужны отдельные cookie-хранилища. Не сочетать access A и cookie B: refresh не возвращает профиль. Не применять запоздалые ответы после смены пользователя.
+4. Если привязка неизвестна, не передавать догадку. При потере ключа сначала предложить восстановление; создание нового устройства не вернёт старую историю. Не повторять автоматически `INVALID_CREDENTIALS` с `name`: это может быть неверный пароль, а при верном — лишняя регистрация.
+5. Лимит — **пять неотозванных устройств на аккаунт**, даже если нет сессии или ключа. При `409 DEVICE_LIMIT_EXCEEDED` войти с известного активного ID, проверить `GET /devices`, осознанно отозвать ненужное устройство. Выход и переименование слот не освобождают. Нет API отзыва до входа.
+
+## `POST /register`
+
+Публичный. Создаёт пользователя без сессии, устройства и автоматического входа.
 
 ```json
 {"username":"alex","password":"N0thEncountered!","consent":{"accepted":true,"policy_version":"1.0"}}
 ```
 
-`201`: `{"id","username","created_at"}`. Занятый username — `409 USERNAME_TAKEN`.
+`username` после trim — 3–50 символов `[A-Za-z0-9_.-]`, хотя бы одна латинская буква, уникальность без учёта регистра. Пароль не обрезается: 10–64 кодовые точки, не равен имени без учёта регистра, без распространённых паролей, простых последовательностей из четырёх букв/цифр и клавиатурных рядов в обе стороны. `consent.accepted` строго `true`, `policy_version` после trim — 1–64 байта.
 
-`POST /login` использует двухшаговый device lifecycle. Новое устройство передаёт только имя:
+`201` → `{"id":"11111111-1111-4111-8111-111111111111","username":"alex","created_at":1735689600000}`. `409 USERNAME_TAKEN`, `400 VALIDATION_ERROR`, `429 RATE_LIMITED` (по умолчанию 10 регистрационных запросов за час с IP).
+
+## `POST /login`
+
+Публичный. Указать ровно один непустой вариант `device`: `name` (1–128 кодовых точек после trim) или `device_id` (UUID). Новый `name` каждый раз создаёт новую регистрацию. Не передавать `pubkey` в login.
 
 ```json
 {"username":"alex","password":"N0thEncountered!","device":{"name":"Chrome on Linux"}}
 ```
 
-Существующее устройство: `"device":{"device_id":"uuid"}`; смешивать `device_id` и `name` нельзя. Refresh token возвращается только как HttpOnly SameSite=Strict cookie и никогда не включается в JSON.
-
-`200`: `{"access_token","token_type":"Bearer","expires_in","device_id","user":{"id","username","created_at"}}`.
-
-- `POST /auth/refresh` — rotation по refresh cookie; response содержит только новый access token metadata.
-- `POST /logout` — `204`, отзывает текущую session.
-- `POST /auth/change-password` — `{"current_password","new_password"}`, отзывает все sessions пользователя.
-
-Нормативные ошибки: `TOKEN_MISSING`, `TOKEN_INVALID`, `TOKEN_EXPIRED`, `INVALID_CREDENTIALS`, `ACCOUNT_BLOCKED`, `REFRESH_EXPIRED`, `TOKEN_REUSED`, `RATE_LIMITED`, `VALIDATION_ERROR`.
-
-## Users
-
-`GET /users?q=&limit=&cursor=` — prefix search active users, `limit` 1–50. Response: `items[{id,username,online,created_at}]`, `next_cursor`.
-
-`GET /users/{user_id}/keys` — активные device public keys пользователя:
-
 ```json
-{"user_id":"uuid","devices":[{"device_id":"uuid","pubkey":"base64-spki","fingerprint":"sha256-hex"}]}
+{"username":"alex","password":"N0thEncountered!","device":{"device_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}}
 ```
 
-## Devices
+`200` и `Set-Cookie`:
 
-- `GET /devices` — все устройства текущего пользователя, включая revoked metadata.
-- `POST /devices` — регистрация/замена public key текущего устройства: `{"pubkey":"base64-spki"}` → `201 {"device_id","fingerprint"}`.
-- `PATCH /devices/{device_id}` — rename: `{"name":"..."}`.
-- `DELETE /devices/{device_id}` — revoke device и все его sessions.
+```json
+{"access_token":"<JWT>","token_type":"Bearer","expires_in":899,"device_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","user":{"id":"11111111-1111-4111-8111-111111111111","username":"alex","created_at":1735689600000}}
+```
 
-Public key — RSA 2048/3072 SPKI в base64. Сервер фиксирует algorithm `RSA-OAEP-SHA-256` и не хранит private keys.
+Access действует до 15 минут. Проверка пароля и принадлежности ID не доказывает владение RSA-ключом. Для новой регистрации нужен [POST /devices](users.md); до публикации устройство не участвует в шифровании.
+
+| Ответ | Значение при login |
+|---|---|
+| `400 VALIDATION_ERROR` | Нет `device`, оба поля, неверный формат UUID или имени |
+| `401 INVALID_CREDENTIALS` | Неверные реквизиты, неизвестный или чужой `device_id` |
+| `401 TOKEN_INVALID` | Собственное устройство было отозвано |
+| `403 ACCOUNT_BLOCKED` | Неактивный аккаунт |
+| `409 DEVICE_LIMIT_EXCEEDED` | Уже пять активных регистраций, запрошена новая |
+| `429 RATE_LIMITED` | По умолчанию после пяти неудач за 15 минут по имени и IP, блокировка до 15 минут с последней неудачи |
+
+## `POST /auth/refresh`
+
+Без Bearer и тела. Отправить через тот же cookie jar. Refresh существует только в `Set-Cookie: amini_refresh=<opaque>; Path=/auth/refresh; Expires=...; HttpOnly; SameSite=Strict` (`Secure` в production), не в JSON. По умолчанию срок 14 суток, сессия максимум 30 суток с login. `200` заменяет cookie и возвращает:
+
+```json
+{"access_token":"<new-JWT>","token_type":"Bearer","expires_in":899}
+```
+
+Координировать один refresh для HTTP и WS одновременно, дождаться сохранения новой cookie. При потере ответа не воспроизводить старую cookie: повторное использование отзывает семейство сессии. При успехе обновить Bearer и послать WS `reauth`. При `401 TOKEN_MISSING`, `TOKEN_INVALID`, `REFRESH_EXPIRED`, `TOKEN_EXPIRED`, `TOKEN_REUSED` не запускать новый refresh в цикле; вернуться ко входу. При `403 ACCOUNT_BLOCKED` прекратить сессию.
+
+## `POST /logout`
+
+Bearer, без тела → `204`, очистка cookie. Отзывает текущую сессию, закрывает WS устройства. Не отзывает устройство, не меняет ключ и не завершает все сессии аккаунта.
+
+## `POST /auth/change-password`
+
+Bearer, `{"current_password":"<old>","new_password":"<new>"}`. Те же правила сложности. `401 INVALID_CREDENTIALS` — неверный текущий пароль, `400 VALIDATION_ERROR` — недопустимый новый. Успех `204`: очистка cookie, отзыв всех сессий и отключение WS пользователя. Требуется повторный login. RSA и отдельный пароль резервной копии от этого не меняются.

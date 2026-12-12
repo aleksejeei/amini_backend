@@ -1,6 +1,6 @@
 # Admin и audit routes
 
-Все routes требуют `Authorization: Bearer <access_token>`.
+Все маршруты требуют [Bearer](README.md). Системная роль аккаунта не связана с ролью в группе.
 
 Роли:
 
@@ -10,19 +10,19 @@
 
 ## `GET /admin/users`
 
-Только `admin`. Возвращает пользователей с техническим статусом и ролью:
+Только `admin`. Без тела, максимум 200 последних по `CreatedAt`, без пагинации. `200`. **Исключение текущей реализации:** внутри `items` здесь и в `/audit` backend сериализует имена полей Go (PascalCase) и время RFC3339 с возможной дробной частью, не `snake_case` и не Unix ms. Новые контракты не должны повторять это отклонение.
 
 ```json
-{"items": [{"id":"uuid","username":"alex","status":"active","role":"user","created_at":"2026-01-01T00:00:00Z"}]}
+{"items":[{"ID":"<uuid>","Username":"Alex","UsernameNormalized":"alex","Status":"active","Role":"user","ConsentPolicyVersion":"1.0","ConsentAt":"2026-01-01T00:00:00Z","CreatedAt":"2026-01-01T00:00:00Z","UpdatedAt":"2026-01-01T00:00:00Z","DeletedAt":null}]}
 ```
 
 ## User lifecycle
 
-Только `admin`:
+Только `admin`, UUID в пути, без тела. Статусы аккаунта: `active`, `blocked`, `deleted`.
 
 - `POST /admin/users/{user_id}/block` — блокирует пользователя и отзывает sessions;
-- `POST /admin/users/{user_id}/unblock` — возвращает статус `active`;
-- `POST /admin/users/{user_id}/delete` — запускает тот же privacy deletion workflow, что и `DELETE /me`.
+- `POST /admin/users/{user_id}/unblock` — возвращает заблокированному статус `active`, не восстанавливает сессии;
+- `POST /admin/users/{user_id}/delete` — тот же необратимый процесс, что и [DELETE /me](messages.md).
 
 Response: `204 No Content`.
 
@@ -34,24 +34,24 @@ Response: `204 No Content`.
 
 Query filters:
 
-- `actor_user_id`;
+- `actor_user_id` — UUID действовавшего пользователя;
 - `event_type`;
 - `object_type`;
 - `object_id`;
 - `request_id`;
-- `from` / `until` в RFC3339;
-- `before_seq` для keyset pagination;
+- `from` / `until` в RFC3339, обе границы включены;
+- `before_seq` — положительное целое, строго меньше этого номера;
 - `limit` 1–500, default 200.
 
-Response:
+Все фильтры необязательны, точные совпадения объединяются через AND. `GET /audit?event_type=auth.login&limit=50` → `200`, новые первыми. Для следующей страницы передать `before_seq` со значением `Sequence` последнего элемента и те же фильтры. Отдельного курсора нет.
 
 ```json
-{"items": [{"sequence": 1, "occurred_at": "2026-01-01T00:00:00Z", "event_type": "auth.login", "result": "success", "metadata": {}, "entry_hash": "hex"}]}
+{"items":[{"Sequence":1,"OccurredAt":"2026-01-01T00:00:00Z","EventType":"auth.login","ObjectType":"session","ObjectID":"<uuid>","Result":"success","RequestID":"req-example-42","Metadata":{},"EntryHash":"<hex>"}]}
 ```
 
 ## `GET /admin/metrics`
 
-Доступно `admin` и `auditor` с действующим access token. Возвращает тот же Prometheus text format, что и infrastructure `/metrics`, но доступ контролируется ролью, а не только CIDR. Используется для ручной auditor-проверки; Prometheus scraping должен идти через `/metrics` из внутренней сети.
+Доступно `admin` и `auditor`. `200 text/plain; version=0.0.4; charset=utf-8` — тот же Prometheus text format, что и `/metrics`, но доступ контролируется ролью. `503 SERVICE_UNAVAILABLE`, если метрики отключены. Для сбора из внутренней сети использовать `/metrics`.
 
 ## `GET /audit/verify`
 
@@ -61,10 +61,11 @@ Response:
 {"valid": true, "last_sequence": 123}
 ```
 
-`false` означает повреждение chain или несоответствие записи сохранённому hash. Verification также журналируется.
+`200` даже при `valid:false`: это несовпадение хеша или связи записей. `last_sequence` — последний проверенный номер при успехе (0 для пустого журнала) либо номер первой проблемной записи. Проверка также журналируется.
 
 ## Ошибки
 
 - `403 ACCESS_DENIED` — недостаточно роли;
-- `422 VALIDATION_ERROR` — некорректный user id/filter;
+- `400 VALIDATION_ERROR` — некорректный ID в пути, попытка заблокировать/удалить себя, неверный лимит, курсор или время;
+- `404 RESOURCE_NOT_FOUND` — неизвестный пользователь при изменении статуса;
 - `401 TOKEN_INVALID`/`TOKEN_EXPIRED` — общая auth middleware ошибка.

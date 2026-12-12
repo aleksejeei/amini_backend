@@ -282,7 +282,7 @@ func (s *Store) listMessageKeys(ctx context.Context, messageID string) ([]domain
 	rows, err := s.pool.Query(ctx, `
 		SELECT message_id::text, device_id::text, user_id::text, key, algorithm, created_at
 		FROM message_keys
-		WHERE message_id = $1::uuid
+		WHERE message_id = $1::uuid AND NOT restored
 		ORDER BY device_id
 	`, messageID)
 	if err != nil {

@@ -135,6 +135,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /chats/{chatID}", s.withAuth(s.handleGetChat))
 	s.mux.HandleFunc("PATCH /chats/{chatID}/notifications", s.withAuth(s.handleSetChatNotifications))
 	s.mux.HandleFunc("GET /history", s.withAuth(s.handleHistory))
+	s.mux.HandleFunc("GET /history/recovery", s.withAuth(s.handleRecoveryPage))
+	s.mux.HandleFunc("POST /history/recovery", s.withAuth(s.handleRestoreKeys))
 	s.mux.HandleFunc("GET /sync", s.withAuth(s.handleSync))
 	s.mux.HandleFunc("POST /files", s.withAuth(s.handleUploadFile))
 	s.mux.HandleFunc("GET /files/{fileID}", s.withAuth(s.handleDownloadFile))
@@ -219,7 +221,7 @@ func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 			w.Header().Add("Vary", "Origin")
 			w.Header().Set("Access-Control-Allow-Credentials", "true")
 			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Request-Id")
-			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 		}
 		if r.Method == http.MethodOptions {
 			if originHeader != "" && !originAllowed {

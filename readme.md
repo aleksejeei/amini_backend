@@ -2,6 +2,8 @@
 
 Backend мессенджера Amini на Go и PostgreSQL. Репозиторий содержит только серверную часть; frontend и клиентская криптография находятся вне этого репозитория.
 
+Для разработчиков клиентов: [HTTP и WS по сценариям](docs/routes/README.md) → [обмен ключами и формат E2EE](docs/encryption.md) → [контрольные векторы](docs/e2ee-vectors.json). Отдельно: [переключение аккаунтов](docs/routes/auth.md) и [проверка совместимости iOS](docs/ios-review.md).
+
 ## Статус
 
 Реализован backend MVP без legacy-совместимости:
@@ -54,7 +56,7 @@ Authentication/users/devices:
 - `POST /register`, `POST /login`, `POST /auth/refresh`, `POST /logout`;
 - `POST /auth/change-password`;
 - `GET /users`, `GET /users/{user_id}/keys`;
-- `GET /devices`, `POST /devices`, `DELETE /devices/{device_id}`.
+- `GET /devices`, `POST /devices`, `PATCH /devices/{device_id}`, `DELETE /devices/{device_id}`.
 
 Chats/messages/sync:
 
@@ -62,6 +64,7 @@ Chats/messages/sync:
 - `POST /groups/{chat_id}/members`, `DELETE /groups/{chat_id}/members/{user_id}`, `PATCH /groups/{chat_id}/members/{user_id}`;
 - `GET /chats`, `GET /chats/{chat_id}`, `PATCH /chats/{chat_id}/notifications`;
 - `GET /history?chat_id=...` или `GET /history?to=...`;
+- `GET /history/recovery`, `POST /history/recovery` — [перенос истории из резервной копии ключей](docs/routes/recovery.md);
 - `GET /sync?since_seq=...`;
 - `POST /files`, `GET /files/{file_id}`;
 - `POST /push/subscribe`, `DELETE /push/subscribe`;
@@ -72,7 +75,7 @@ Privacy/admin/operations:
 
 - `GET /me/export`, `DELETE /me`;
 - `GET /admin/users`;
-- `POST /admin/users/{user_id}/block|unblock|delete`;
+- `POST /admin/users/{user_id}/block`, `POST /admin/users/{user_id}/unblock`, `POST /admin/users/{user_id}/delete`;
 - `GET /audit`, `GET /audit/verify`, `GET /admin/metrics`;
 - `GET /healthz`, `GET /readyz`, `GET /metrics`.
 
@@ -115,7 +118,8 @@ make test-integration
 - [Запуск и конфигурация](docs/run.md)
 - [Архитектура](docs/architecture.md)
 - [Схема данных](docs/database.md)
-- [Authentication/users/devices API](docs/routes/auth.md)
+- [Регистрация, вход и сессии](docs/routes/auth.md)
+- [Пользователи, устройства и копии ключей](docs/routes/users.md)
 - [Chats API](docs/routes/chats.md)
 - [Messages/sync/privacy API](docs/routes/messages.md)
 - [Admin/audit API](docs/routes/admin.md)
