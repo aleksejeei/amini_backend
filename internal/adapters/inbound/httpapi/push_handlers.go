@@ -16,6 +16,23 @@ type pushSubscribeRequest struct {
 	} `json:"keys"`
 }
 
+type pushConfigResponse struct {
+	Enabled        bool    `json:"enabled"`
+	VAPIDPublicKey *string `json:"vapid_public_key"`
+}
+
+func (s *Server) handlePushConfig(w http.ResponseWriter, _ *http.Request) {
+	var publicKey *string
+	if s.config.PushEnabled {
+		value := s.config.VAPIDPublicKey
+		publicKey = &value
+	}
+	writeJSON(w, http.StatusOK, pushConfigResponse{
+		Enabled:        s.config.PushEnabled,
+		VAPIDPublicKey: publicKey,
+	})
+}
+
 func (s *Server) handlePushSubscribe(w http.ResponseWriter, r *http.Request) {
 	var request pushSubscribeRequest
 	if err := decodeJSON(w, r, &request, s.config.MaxJSONBodyBytes); err != nil {

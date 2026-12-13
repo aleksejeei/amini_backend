@@ -66,14 +66,24 @@
 
 ## Web Push
 
+`GET /push/config` — клиентская конфигурация Web Push, `200`:
+
+```json
+{"enabled":true,"vapid_public_key":"base64url"}
+```
+
+При выключенной отправке: `{"enabled":false,"vapid_public_key":null}`. `vapid_public_key` — публичный VAPID application server key в Base64URL **без padding**, несжатая точка P-256 длиной 65 байт. Он не секретный, не является `keys.p256dh` подписки и не относится к RSA-ключам E2EE; приватный VAPID key API не возвращает.
+
+Перед включением уведомлений клиент запрашивает этот маршрут. При `enabled:false` переключатель уведомлений не активировать. При `enabled:true` передать ключ в `pushManager.subscribe({userVisibleOnly:true, applicationServerKey: ...})`; для браузерной совместимости преобразовать Base64URL в `Uint8Array`. Пользователь не должен вводить ключ вручную. Если существующая browser subscription создана с другим `subscription.options.applicationServerKey`, сначала выполнить `unsubscribe()`, затем подписаться заново с актуальным ключом.
+
 `POST /push/subscribe`:
 
 ```json
 {"endpoint":"https://push-service/...","keys":{"p256dh":"base64url","auth":"base64url"}}
 ```
 
-Создаёт или обновляет подписку текущего устройства → `201 {"subscribed":true}`. Абсолютный HTTPS endpoint до 2048 байт; не журналировать URL. Обе строки — Base64URL **без padding**: `p256dh` — несжатая точка P-256, 65 байт, `auth` — 16 байт. Это не пара RSA для сообщений. `400 VALIDATION_ERROR`, `409 CONFLICT` при занятом endpoint.
+Создаёт или обновляет подписку текущего устройства → `201 {"subscribed":true}`. Абсолютный HTTPS endpoint до 2048 байт; не журналировать URL. Обе строки — Base64URL **без padding**: `p256dh` — несжатая точка P-256, 65 байт, `auth` — 16 байт. Это не пара RSA для сообщений. Тело формировать только из `endpoint` и `keys`; не отправлять browser `PushSubscription` целиком с `expirationTime`, потому что неизвестные поля отклоняются. `400 VALIDATION_ERROR`, `409 CONFLICT` при занятом endpoint.
 
 `DELETE /push/subscribe` без тела → `204`, удаляет подписку текущего устройства.
 
-Успех регистрации не гарантирует отправку (`PUSH_ENABLED` по умолчанию выключен). При включённой доставке содержимое нейтральное: `{"type":"message","title":"Новое сообщение","chat_id":"<id>","message_id":"<uuid>"}`. `muted` подавляет Web Push, кроме явного упоминания в `mentions`. Не путать с WS-событием `notification`.
+Успех регистрации не гарантирует отправку: сначала проверить `GET /push/config`. При включённой доставке содержимое нейтральное: `{"type":"message","title":"Новое сообщение","chat_id":"<id>","message_id":"<uuid>"}`. `muted` подавляет Web Push, кроме явного упоминания в `mentions`. Не путать с WS-событием `notification`.

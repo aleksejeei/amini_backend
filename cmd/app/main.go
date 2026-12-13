@@ -156,6 +156,8 @@ func run(ctx context.Context, logger *slog.Logger) error {
 			HTTPRateWindow:        cfg.HTTPRateWindow,
 			MaxJSONBodyBytes:      cfg.MaxJSONBodyBytes,
 			FileMaxBytes:          cfg.FileMaxBytes,
+			PushEnabled:           cfg.PushEnabled,
+			VAPIDPublicKey:        cfg.VAPIDPublicKey,
 			Metrics:               metricsRegistry,
 			MetricsAllowedCIDRs:   cfg.MetricsAllowedCIDRs,
 		},

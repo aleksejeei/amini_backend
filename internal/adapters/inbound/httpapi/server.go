@@ -27,6 +27,8 @@ type ServerConfig struct {
 	HTTPRateWindow        time.Duration
 	MaxJSONBodyBytes      int64
 	FileMaxBytes          int64
+	PushEnabled           bool
+	VAPIDPublicKey        string
 	Metrics               *metrics.Metrics
 	MetricsAllowedCIDRs   []string
 }
@@ -140,6 +142,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /sync", s.withAuth(s.handleSync))
 	s.mux.HandleFunc("POST /files", s.withAuth(s.handleUploadFile))
 	s.mux.HandleFunc("GET /files/{fileID}", s.withAuth(s.handleDownloadFile))
+	s.mux.HandleFunc("GET /push/config", s.withAuth(s.handlePushConfig))
 	s.mux.HandleFunc("POST /push/subscribe", s.withAuth(s.handlePushSubscribe))
 	s.mux.HandleFunc("DELETE /push/subscribe", s.withAuth(s.handlePushUnsubscribe))
 	s.mux.HandleFunc("GET /me/key-backups", s.withAuth(s.handleListKeyBackups))

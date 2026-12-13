@@ -67,7 +67,7 @@ Chats/messages/sync:
 - `GET /history/recovery`, `POST /history/recovery` — [перенос истории из резервной копии ключей](docs/routes/recovery.md);
 - `GET /sync?since_seq=...`;
 - `POST /files`, `GET /files/{file_id}`;
-- `POST /push/subscribe`, `DELETE /push/subscribe`;
+- `GET /push/config`, `POST /push/subscribe`, `DELETE /push/subscribe`;
 - `PUT /devices/{device_id}/key-backup`, `GET /me/key-backups`, `DELETE /devices/{device_id}/key-backup`;
 - `GET /ws`.
 
