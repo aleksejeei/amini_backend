@@ -71,6 +71,26 @@
         "mentions": [],
         "created_at": 1735689600002
       }
+    },
+    {
+      "name": "direct-text-reply",
+      "plaintext_utf8": "{\"v\":1,\"kind\":\"text\",\"text\":\"Согласен\",\"reply_to\":{\"message_id\":\"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee0\",\"sender_id\":\"11111111-1111-4111-8111-111111111111\",\"kind\":\"text\",\"preview\":\"Привет, Amini! 👋\"}}",
+      "aad_utf8": "90b3f6e0fe9888c051f30305c43f6b8ab04e99944980f8715cc9f6e6b7fe9503:cccccccc-cccc-4ccc-8ccc-ccccccccccc3:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "aes_key_base64": "gIGCg4SFhoeIiYqLjI2Oj5CRkpOUlZaXmJmam5ydnp8=",
+      "message": {
+        "id": "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee3",
+        "chat_id": "90b3f6e0fe9888c051f30305c43f6b8ab04e99944980f8715cc9f6e6b7fe9503",
+        "sender_id": "11111111-1111-4111-8111-111111111111",
+        "sender_device_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        "client_msg_id": "cccccccc-cccc-4ccc-8ccc-ccccccccccc3",
+        "seq": 103,
+        "type": "text",
+        "data": "27nacKKAElvLQuZGM2/yUk6MNiYTKG2Q/IR47zmV7qi4+ctUTM8EEPiKWiyS9I91ZIJldzfkJo1tH6KUa93+QmicPUN1eSU0bL5kgZOg4v5uTieFwWFWkGlj5OLegNyeWgkS+ogCB4BOYWD9hyESF9fQAq6KL2wdH/RnMuK9i0O26UqGdr0lTEY46FtXRZdcjSSapARx8TMy6m0I+0vjziUh5mtzCf0fiYz5UtZx2LSotM2fRv8Ios72Bd4XKRDpFWAtZV25sfmXPy49Behq/sxbI6GEuclhcxvOGJi2Exs3YubaNi27",
+        "iv": "0NHS09TV1tfY2drb",
+        "key": "V3zyrv1Cc6w7CJSPeBd77WhR17e6T6Cm3r8Tv16kDerDx6zuhrs+4Waix2owIlR2voQG7KAKNwfbzju6BvRKHv8X86jn+1n33WlNnvAmzViPwwNoiWnT27cJLI4XE4zYFrCKpifE9G+S2OYa5WGdSwCb4gJcmeufyVNJbXE0eYmFdzvXX9fhFndehxPXXSgOJIpdFNT6gah/swQPFp7e50C87B3bliMs5m6kSgVO/q+GezjmTtB2buKPE7eJQoNOwWiOcnb8Cub4zrtCFBG6aytw5/oWxsKlz5/7rXbyPIfSVBOICOT8kY+f1Rdav3WTU8rzLVec+6+y81QtTAmhLw==",
+        "mentions": [],
+        "created_at": 1735689600003
+      }
     }
   ]
 }
