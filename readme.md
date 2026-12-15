@@ -2,7 +2,7 @@
 
 Backend мессенджера Amini на Go и PostgreSQL. Репозиторий содержит только серверную часть; frontend и клиентская криптография находятся вне этого репозитория.
 
-Для разработчиков клиентов: [HTTP и WS по сценариям](docs/routes/README.md) → [обмен ключами и формат E2EE](docs/encryption.md) → [контрольные векторы](docs/e2ee-vectors.json). Отдельно: [переключение аккаунтов](docs/routes/auth.md) и [проверка совместимости iOS](docs/ios-review.md).
+Для разработчиков клиентов: [HTTP и WS по сценариям](docs/routes/README.md) → [обмен ключами и формат E2EE](docs/encryption.md) → [контрольные векторы](docs/e2ee-vectors.json). Отдельно: [переключение аккаунтов](docs/routes/auth.md).
 
 ## Статус
 
