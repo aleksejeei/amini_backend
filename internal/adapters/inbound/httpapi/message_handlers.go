@@ -64,7 +64,8 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 			writeValidationFailure(w, r, domain.NewValidationError("until", "must be Unix milliseconds UTC"))
 			return
 		}
-		createdUntil = &parsed
+		exclusive := parsed.Add(time.Millisecond)
+		createdUntil = &exclusive
 	}
 	if senderID := query.Get("sender_id"); senderID != "" {
 		if _, err := uuid.Parse(senderID); err != nil {
@@ -113,6 +114,20 @@ func parseBeforeCursor(raw string) (time.Time, string, error) {
 	if err != nil {
 		return time.Time{}, "", err
 	}
+	if rest, found := strings.CutPrefix(string(decoded), "2:"); found {
+		parts := strings.SplitN(rest, ":", 2)
+		if len(parts) != 2 {
+			return time.Time{}, "", strconv.ErrSyntax
+		}
+		micros, err := strconv.ParseInt(parts[0], 10, 64)
+		if err != nil || micros < 0 {
+			return time.Time{}, "", strconv.ErrSyntax
+		}
+		if _, err := uuid.Parse(parts[1]); err != nil {
+			return time.Time{}, "", err
+		}
+		return time.UnixMicro(micros).UTC(), parts[1], nil
+	}
 	parts := strings.SplitN(string(decoded), ":", 2)
 	if len(parts) != 2 {
 		return time.Time{}, "", strconv.ErrSyntax
@@ -128,7 +143,7 @@ func parseBeforeCursor(raw string) (time.Time, string, error) {
 }
 
 func encodeBeforeCursor(createdAt time.Time, messageID string) string {
-	return base64.RawURLEncoding.EncodeToString([]byte(strconv.FormatInt(unixMillisHTTP(createdAt), 10) + ":" + messageID))
+	return base64.RawURLEncoding.EncodeToString([]byte("2:" + strconv.FormatInt(createdAt.UTC().UnixMicro(), 10) + ":" + messageID))
 }
 
 func parseUnixMillisQuery(raw string) (time.Time, error) {

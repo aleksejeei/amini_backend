@@ -15,7 +15,7 @@ func NewSyncService(syncRepo domain.SyncEventRepository) *SyncService {
 }
 
 func (s *SyncService) EventsSince(ctx context.Context, deviceID string, since int64, limit int) ([]domain.SyncEvent, error) {
-	if limit <= 0 || limit > 500 {
+	if limit <= 0 {
 		limit = 200
 	}
 	return s.syncRepo.ListDeviceEvents(ctx, deviceID, since, limit)

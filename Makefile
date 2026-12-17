@@ -36,4 +36,4 @@ smoke:
 
 test-integration:
 	@test -n "$(AMINI_TEST_DATABASE_URL)" || (echo "Set AMINI_TEST_DATABASE_URL to a disposable database whose name contains 'test'"; exit 2)
-	go test ./internal/adapters/outbound/postgresstore -run TestSaveEncryptedMessageUsesGlobalSequenceAndIdempotency -v
+	go test ./internal/adapters/outbound/postgresstore -v

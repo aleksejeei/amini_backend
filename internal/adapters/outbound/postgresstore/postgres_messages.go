@@ -329,7 +329,7 @@ func (s *Store) ListMessages(ctx context.Context, filter domain.MessageHistoryFi
 	}
 	if filter.CreatedUntil != nil {
 		args = append(args, *filter.CreatedUntil)
-		where = append(where, fmt.Sprintf("m.created_at <= $%d", len(args)))
+		where = append(where, fmt.Sprintf("m.created_at < $%d", len(args)))
 	}
 	args = append(args, filter.Limit)
 	limitArg := len(args)

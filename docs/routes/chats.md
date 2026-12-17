@@ -42,7 +42,7 @@
 | `POST /groups/{chat_id}/members` | `{"user_id":"<uuid>","role":"member"}`; `role` необязательна, `member` по умолчанию или `admin` | `owner`, `admin` | 204 |
 | `PATCH /groups/{chat_id}/members/{user_id}` | `{"role":"admin"}` либо `{"role":"member"}` | Только `owner`, не для владельца | 204 |
 | `DELETE /groups/{chat_id}/members/{user_id}` | Без тела | `owner`, `admin`; нельзя исключить владельца | 204 |
-| `PATCH /chats/{chat_id}/notifications` | `{"muted":true}` или `{"muted":false}` | Сам активный участник, включая direct | 204 |
+| `PATCH /chats/{chat_id}/notifications` | `{"muted":true}` или `{"muted":false}`; поле `muted` обязательно, `{}` и `null` отклоняются с `400` | Сам активный участник, включая direct | 204 |
 
 Роли группы не зависят от системной роли. После `group_updated` перечитать состав и ключи. Новый участник не видит историю до вступления; исключённый не имеет доступа к чату и не входит в будущую рассылку. Это не удаляет скачанные им сообщения.
 

@@ -172,6 +172,9 @@ func (s *ChatService) ChangeMembership(ctx context.Context, actor domain.AuthCon
 	if err := validateChatID(strings.TrimSpace(chatID)); err != nil {
 		return err
 	}
+	if err := validateUUID(targetUserID, "user_id"); err != nil {
+		return err
+	}
 	actorID := actor.User.ID
 	chat, err := s.chats.GetChatForUser(ctx, chatID, actorID)
 	if err != nil {
@@ -204,9 +207,6 @@ func (s *ChatService) ChangeMembership(ctx context.Context, actor domain.AuthCon
 		}
 		if len(chat.Members) >= 50 {
 			return domain.NewValidationError("member_ids", "group member limit exceeded")
-		}
-		if err := validateUUID(targetUserID, "user_id"); err != nil {
-			return err
 		}
 		if role != domain.ChatMemberRoleMember && role != domain.ChatMemberRoleAdmin {
 			role = domain.ChatMemberRoleMember

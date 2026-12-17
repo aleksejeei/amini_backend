@@ -92,7 +92,7 @@ func (s *Server) handleGetChat(w http.ResponseWriter, r *http.Request) {
 }
 
 type chatNotificationsRequest struct {
-	Muted bool `json:"muted"`
+	Muted *bool `json:"muted"`
 }
 
 func (s *Server) handleSetChatNotifications(w http.ResponseWriter, r *http.Request) {
@@ -101,7 +101,11 @@ func (s *Server) handleSetChatNotifications(w http.ResponseWriter, r *http.Reque
 		writeDecodeError(w, r, err)
 		return
 	}
-	if err := s.chats.SetNotificationsMuted(r.Context(), currentAuth(r).User.ID, r.PathValue("chatID"), request.Muted); err != nil {
+	if request.Muted == nil {
+		writeValidationFailure(w, r, domain.NewValidationError("muted", "is required"))
+		return
+	}
+	if err := s.chats.SetNotificationsMuted(r.Context(), currentAuth(r).User.ID, r.PathValue("chatID"), *request.Muted); err != nil {
 		s.writeChatError(w, r, err, "set chat notifications")
 		return
 	}
